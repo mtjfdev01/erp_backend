@@ -21,6 +21,8 @@ import { memoryStorage } from "multer";
 import { TasksService } from "./tasks.service";
 import { CreateTaskDto } from "./dto/create-task.dto";
 import { UpdateTaskDto } from "./dto/update-task.dto";
+import { CreateSubtaskDto } from "./dto/create-subtask.dto";
+import { UpdateSubtaskDto } from "./dto/update-subtask.dto";
 import { AssignTaskDto } from "./dto/assign-task.dto";
 import { ApproveTaskDto } from "./dto/approve-task.dto";
 import { AddAttachmentDto } from "./dto/add-attachment.dto";
@@ -199,7 +201,7 @@ export class TasksController {
     @CurrentUser() user: User,
     @Res() res: Response,
   ) {
-    const result = await this.tasksService.findOne(+id, user);
+    const result = await this.tasksService.findOne(id, user);
     return res.status(HttpStatus.OK).json({ success: true, data: result });
   }
 
@@ -218,7 +220,7 @@ export class TasksController {
     @CurrentUser() user: User,
     @Res() res: Response,
   ) {
-    const approval = await this.tasksService.getApprovalStateForTask(+id, user);
+    const approval = await this.tasksService.getApprovalStateForTask(id, user);
     const data: TaskApprovalStateDto | null = approval
       ? {
           task_id: approval.task_id,
@@ -355,7 +357,7 @@ export class TasksController {
     @CurrentUser() user: User,
     @Res() res: Response,
   ) {
-    const result = await this.tasksService.transitionStatus(+id, dto, user);
+    const result = await this.tasksService.transitionStatus(id, dto, user);
     return res.status(HttpStatus.OK).json({ success: true, data: result });
   }
 
@@ -373,7 +375,7 @@ export class TasksController {
     @CurrentUser() user: User,
     @Res() res: Response,
   ) {
-    const result = await this.tasksService.addAttachment(+id, dto, user);
+    const result = await this.tasksService.addAttachment(id, dto, user);
     return res.status(HttpStatus.OK).json({ success: true, data: result });
   }
 
@@ -401,7 +403,7 @@ export class TasksController {
     const uploaded = await this.s3Storage.uploadTaskAttachment(file);
     const attachmentName = String(description || name || "").trim() || undefined;
     const result = await this.tasksService.addAttachment(
-      +id,
+      id,
       {
         file_name: file.originalname,
         file_url: uploaded.url,
@@ -450,7 +452,7 @@ export class TasksController {
     @CurrentUser() user: User,
     @Res() res: Response,
   ) {
-    const result = await this.tasksService.addComment(+id, dto, user);
+    const result = await this.tasksService.addComment(id, dto, user);
     return res.status(HttpStatus.OK).json({ success: true, data: result });
   }
 
@@ -664,7 +666,7 @@ export class TasksController {
     @CurrentUser() user: User,
     @Res() res: Response,
   ) {
-    const result = await this.tasksService.updateProgress(+id, dto, user);
+    const result = await this.tasksService.updateProgress(id, dto, user);
     return res.status(HttpStatus.OK).json({ success: true, data: result });
   }
 
@@ -682,7 +684,103 @@ export class TasksController {
     @CurrentUser() user: User,
     @Res() res: Response,
   ) {
-    const result = await this.tasksService.updateProgress(+id, dto, user);
+    const result = await this.tasksService.updateProgress(id, dto, user);
+    return res.status(HttpStatus.OK).json({ success: true, data: result });
+  }
+
+  // ==========================================
+  // SUBTASK ENDPOINTS
+  // ==========================================
+
+  @Post(":id/subtasks")
+  @RequiredPermissions([
+    "tasking.tasks.update",
+    "tasks.update",
+    "tasking.tasks.create",
+    "tasks.create",
+    "super_admin",
+  ])
+  async createSubtask(
+    @Param("id") id: string,
+    @Body() dto: CreateSubtaskDto,
+    @CurrentUser() user: User,
+    @Res() res: Response,
+  ) {
+    const result = await this.tasksService.createSubtask(+id, dto, user);
+    return res.status(HttpStatus.CREATED).json({ success: true, data: result });
+  }
+
+  @Get(":id/subtasks")
+  @RequiredPermissions([
+    "tasking.tasks.view",
+    "tasks.view",
+    "tasking.tasks.list_view",
+    "tasks.list_view",
+    "super_admin",
+  ])
+  async getSubtasks(
+    @Param("id") id: string,
+    @CurrentUser() user: User,
+    @Res() res: Response,
+  ) {
+    const result = await this.tasksService.getSubtasks(id, user);
+    return res.status(HttpStatus.OK).json({ success: true, data: result });
+  }
+
+  @Patch(":id/subtasks/:subtaskId")
+  @RequiredPermissions([
+    "tasking.tasks.update",
+    "tasks.update",
+    "super_admin",
+  ])
+  async updateSubtask(
+    @Param("id") id: string,
+    @Param("subtaskId") subtaskId: string,
+    @Body() dto: UpdateSubtaskDto,
+    @CurrentUser() user: User,
+    @Res() res: Response,
+  ) {
+    const result = await this.tasksService.updateSubtask(+id, +subtaskId, dto, user);
+    return res.status(HttpStatus.OK).json({ success: true, data: result });
+  }
+
+  @Post(":id/subtasks/:subtaskId/status-transition")
+  @RequiredPermissions([
+    "tasking.tasks.update",
+    "tasks.update",
+    "super_admin",
+  ])
+  async transitionSubtaskStatus(
+    @Param("id") id: string,
+    @Param("subtaskId") subtaskId: string,
+    @Body() dto: StatusTransitionDto,
+    @CurrentUser() user: User,
+    @Res() res: Response,
+  ) {
+    const result = await this.tasksService.transitionSubtaskStatus(
+      +id,
+      +subtaskId,
+      dto,
+      user,
+    );
+    return res.status(HttpStatus.OK).json({ success: true, data: result });
+  }
+
+  @Delete(":id/subtasks/:subtaskId")
+  @RequiredPermissions([
+    "tasking.tasks.update",
+    "tasks.update",
+    "tasking.tasks.delete",
+    "tasks.delete",
+    "super_admin",
+  ])
+  async deleteSubtask(
+    @Param("id") id: string,
+    @Param("subtaskId") subtaskId: string,
+    @CurrentUser() user: User,
+    @Res() res: Response,
+  ) {
+    const result = await this.tasksService.deleteSubtask(+id, +subtaskId, user);
     return res.status(HttpStatus.OK).json({ success: true, data: result });
   }
 }

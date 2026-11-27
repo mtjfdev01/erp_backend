@@ -52,6 +52,8 @@ export enum RecurrenceEndType {
   AFTER_OCCURRENCES = "after_occurrences",
 }
 
+import { TaskSubtask } from "./task-subtask.entity";
+
 @Entity("tasks")
 export class Task {
   @PrimaryGeneratedColumn("increment")
@@ -231,6 +233,15 @@ export class Task {
 
   @OneToMany(() => TaskDueDateExtension, (ext) => ext.task)
   due_date_extensions: TaskDueDateExtension[];
+
+  @OneToMany(() => TaskSubtask, (subtask) => subtask.task)
+  subtasks: TaskSubtask[];
+
+  @Column({ type: "int", default: 0 })
+  subtasks_total_count: number;
+
+  @Column({ type: "int", default: 0 })
+  subtasks_completed_count: number;
 
   @CreateDateColumn({ type: "timestamp", default: () => "CURRENT_TIMESTAMP" })
   created_at: Date;
