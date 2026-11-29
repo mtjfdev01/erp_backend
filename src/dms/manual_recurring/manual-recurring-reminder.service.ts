@@ -41,6 +41,7 @@ import {
   getMonthlyEarlyReminderDedupeKey,
   getPktDateString,
   getPktYmdPlusDays,
+  isMinMonthlyGapSatisfiedFromDate,
   isSubscriptionBillingDayToday,
   isSubscriptionEarlyBillingReminderDayToday,
   MONTHLY_EARLY_REMINDER_DAYS,
@@ -1493,6 +1494,7 @@ export class ManualRecurringReminderService {
         let reminderDedupeKey = getReminderDedupeKey(frequency, periodKey);
         let periodBounds = defaultPeriodBounds;
 
+        let billingYmdForGap: string | null = null;
         if (billingInterval === "month") {
           if (isSubscriptionEarlyBillingReminderDayToday(row)) {
             reminderPhase = "early";
@@ -1507,6 +1509,7 @@ export class ManualRecurringReminderService {
             reminderPhase === "early"
               ? getPktYmdPlusDays(MONTHLY_EARLY_REMINDER_DAYS)
               : getPktDateString();
+          billingYmdForGap = billingYmd;
           periodKey = resolveMonthlyPeriodKeyForBillingYmd(billingYmd);
           reminderDedupeKey =
             reminderPhase === "early"
@@ -1526,6 +1529,19 @@ export class ManualRecurringReminderService {
         if (installmentPaid) {
           skipped += 1;
           continue;
+        }
+
+        // 20-day gap from last completed installment → next payment link
+        if (!force) {
+          const lastPaidAt =
+            await this.recurringLedgerService.getLastCompletedInstallmentPaidAt(
+              row.id,
+            );
+          const gapTargetYmd = billingYmdForGap || getPktDateString();
+          if (!isMinMonthlyGapSatisfiedFromDate(gapTargetYmd, lastPaidAt)) {
+            skipped += 1;
+            continue;
+          }
         }
 
         // Prepaid coverage: skip reminders (thanks sent once on upfront payment)
