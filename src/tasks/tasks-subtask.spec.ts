@@ -97,10 +97,33 @@ describe("TasksService Subtasking Mechanism", () => {
 
       expect(subtask.depth).toBe(1);
       expect(subtask.parent_subtask_id).toBeNull();
+      expect(mockTaskSubtaskRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({ task_id: 10 }),
+      );
       expect(mockTaskRepo.update).toHaveBeenCalledWith(10, {
         subtasks_total_count: 1,
         subtasks_completed_count: 0,
       });
+    });
+
+    it("should persist MOV points with the parent task ID", async () => {
+      mockTaskSubtaskRepo.count
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(0);
+      const movItems = ["Signed delivery form", "Photo evidence uploaded"];
+
+      await (service as TasksService).createSubtask(
+        10,
+        { title: "Subtask with MOV", mov_items: movItems },
+        mockUser,
+      );
+
+      expect(mockTaskSubtaskRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          task_id: 10,
+          mov_items: movItems,
+        }),
+      );
     });
 
     it("should allow creating a Level 3 nested subtask (depth 2 under depth 1 parent)", async () => {
