@@ -4023,6 +4023,8 @@ export class TasksService implements OnModuleInit {
         department: parentTask.department,
         created_by_id: parentTask.created_by_id,
         created_by: parentTask.created_by,
+        assigned_user_ids: parentTask.assigned_user_ids || [],
+        assigned_users_meta: parentTask.assigned_users_meta || [],
       },
       parent_subtask_id: subtask.parent_subtask_id,
       parent_subtask: subtask.parent_subtask
@@ -5681,6 +5683,98 @@ export class TasksService implements OnModuleInit {
     return null;
   }
 
+  private async updateSubtaskProgress(
+    subtaskId: number,
+    payload: { progress: number; notes?: string },
+    currentUser: User,
+  ): Promise<Task> {
+    const subtask = await this.taskSubtaskRepo.findOne({
+      where: { id: subtaskId },
+    });
+    if (!subtask) throw new NotFoundException("Subtask not found");
+
+    const task = await this.findOne(subtask.task_id, currentUser);
+    this.validateSubtaskMovProgressAccess(
+      subtask,
+      task,
+      payload.notes,
+      currentUser,
+    );
+
+    let mergedNotes = subtask.last_progress_notes;
+    if (payload.notes !== undefined) {
+      const indicesMatch = payload.notes.match(/\[indices:([^\]]*)\]/);
+      if (indicesMatch) {
+        const indices = indicesMatch[1]
+          .split(",")
+          .filter(Boolean)
+          .map(Number);
+        const parseOwnership = (value: string | null | undefined) => {
+          const match = value?.match(/\[ownership:([^\]]+)\]/);
+          if (!match) return {};
+          return Object.fromEntries(
+            match[1]
+              .split(",")
+              .map((pair) => pair.split("="))
+              .filter(
+                ([index, userId]) =>
+                  Number.isInteger(Number(index)) &&
+                  Number.isInteger(Number(userId)),
+              )
+              .map(([index, userId]) => [Number(index), Number(userId)]),
+          ) as Record<number, number>;
+        };
+        const existingOwnership = parseOwnership(subtask.last_progress_notes);
+        const incomingOwnership = parseOwnership(payload.notes);
+        indices.forEach((index) => {
+          if (incomingOwnership[index] === undefined) {
+            incomingOwnership[index] =
+              existingOwnership[index] || Number(currentUser.id);
+          }
+        });
+        const ownershipText = Object.entries(incomingOwnership)
+          .filter(([index]) => indices.includes(Number(index)))
+          .sort(([left], [right]) => Number(left) - Number(right))
+          .map(([index, userId]) => `${index}=${userId}`)
+          .join(",");
+        const noteText = payload.notes
+          .replace(/\s*\[indices:[^\]]*\]/, "")
+          .replace(/\s*\[ownership:[^\]]*\]/, "")
+          .trim();
+        const normalizedNotes =
+          `${noteText}${noteText ? " " : ""}[indices:${indices.join(",")}]` +
+          (ownershipText ? `[ownership:${ownershipText}]` : "");
+        mergedNotes = this.mergeMovProgressNotes(
+          subtask.last_progress_notes,
+          normalizedNotes,
+          currentUser,
+        );
+      } else {
+        mergedNotes = payload.notes;
+      }
+    }
+
+    let progress = Math.min(100, Math.max(0, Number(payload.progress) || 0));
+    if (
+      mergedNotes &&
+      Array.isArray(subtask.mov_items) &&
+      subtask.mov_items.length > 0
+    ) {
+      const indicesMatch = mergedNotes.match(/\[indices:([^\]]*)\]/);
+      const checkedCount = indicesMatch && indicesMatch[1]
+        ? indicesMatch[1].split(",").filter(Boolean).length
+        : 0;
+      progress = Math.round((checkedCount / subtask.mov_items.length) * 100);
+    }
+
+    subtask.progress = progress;
+    if (mergedNotes !== undefined) subtask.last_progress_notes = mergedNotes;
+    subtask.updated_by_id = Number(currentUser.id);
+    await this.taskSubtaskRepo.save(subtask);
+    await this.recalculateSubtaskCounts(subtask.task_id);
+    return (await this.findOneSubtask(subtaskId, currentUser)) as any;
+  }
+
   async updateProgress(
     id: number | string,
     payload: { progress: number; notes?: string },
@@ -5688,37 +5782,13 @@ export class TasksService implements OnModuleInit {
   ): Promise<Task> {
     const subtaskId = this.resolveSubtaskId(id);
     if (subtaskId) {
-      const subtask = await this.taskSubtaskRepo.findOne({
-        where: { id: subtaskId },
-      });
-      if (!subtask) throw new NotFoundException("Subtask not found");
-      let val = Math.min(100, Math.max(0, Number(payload.progress) || 0));
-      subtask.progress = val;
-      if (payload.notes !== undefined) {
-        subtask.last_progress_notes = payload.notes;
-      }
-      subtask.updated_by_id = Number(currentUser.id);
-      await this.taskSubtaskRepo.save(subtask);
-      await this.recalculateSubtaskCounts(subtask.task_id);
-      return (await this.findOneSubtask(subtaskId, currentUser)) as any;
+      return this.updateSubtaskProgress(subtaskId, payload, currentUser);
     }
 
     const task = await this.findOne(id, currentUser, { filterMov: false });
     if ((task as any).is_subtask) {
       const stId = (task as any).raw_subtask_id;
-      const subtask = await this.taskSubtaskRepo.findOne({
-        where: { id: stId },
-      });
-      if (!subtask) throw new NotFoundException("Subtask not found");
-      let val = Math.min(100, Math.max(0, Number(payload.progress) || 0));
-      subtask.progress = val;
-      if (payload.notes !== undefined) {
-        subtask.last_progress_notes = payload.notes;
-      }
-      subtask.updated_by_id = Number(currentUser.id);
-      await this.taskSubtaskRepo.save(subtask);
-      await this.recalculateSubtaskCounts(subtask.task_id);
-      return (await this.findOneSubtask(stId, currentUser)) as any;
+      return this.updateSubtaskProgress(stId, payload, currentUser);
     }
     this.validateMovProgressAccess(task, payload.notes, currentUser);
     const mergedNotes = this.mergeMovProgressNotes(
@@ -5945,8 +6015,10 @@ export class TasksService implements OnModuleInit {
       .sort(([a], [b]) => Number(a) - Number(b))
       .map(([index, userId]) => `${index}=${userId}`)
       .join(',');
-    const noteText = incomingNotes.split(' [indices:')[0];
-    return `${noteText} [indices:${mergedIndices.join(',')}]${ownership ? `[ownership:${ownership}]` : ''}`;
+    const noteText = incomingNotes
+      .replace(/\s*\[indices:[^\]]*\](?:\[ownership:[^\]]*\])?/, "")
+      .trim();
+    return `${noteText}${noteText ? " " : ""}[indices:${mergedIndices.join(",")}]${ownership ? `[ownership:${ownership}]` : ""}`;
   }
 
   async requestDueDateExtension(
@@ -7134,6 +7206,119 @@ export class TasksService implements OnModuleInit {
     return false;
   }
 
+  private getSubtaskWorkflowTask(task: Task, subtask: TaskSubtask): Task {
+    const hasSpecificAssignees =
+      (Array.isArray(subtask.assigned_user_ids) &&
+        subtask.assigned_user_ids.length > 0) ||
+      (Array.isArray(subtask.assigned_users_meta) &&
+        subtask.assigned_users_meta.length > 0);
+
+    return {
+      ...task,
+      id: subtask.id,
+      status: subtask.status,
+      created_by_id: task.created_by_id ?? task.created_by?.id,
+      assigned_user_ids: hasSpecificAssignees
+        ? subtask.assigned_user_ids
+        : task.assigned_user_ids,
+      assigned_users_meta: hasSpecificAssignees
+        ? subtask.assigned_users_meta
+        : task.assigned_users_meta,
+      mov_items: subtask.mov_items || [],
+      mov_assignments: [],
+      subtasks_total_count: 0,
+      subtasks_completed_count: 0,
+    } as Task;
+  }
+
+  private validateSubtaskMovProgressAccess(
+    subtask: TaskSubtask,
+    task: Task,
+    notes: string | undefined,
+    currentUser: User,
+  ): void {
+    if (!this.isSubtaskAssignee(subtask, currentUser, task)) {
+      throw new ForbiddenException(
+        "Only users assigned to this subtask can update its MOV progress.",
+      );
+    }
+
+    const incomingIndicesMatch = notes?.match(/\[indices:([^\]]*)\]/);
+    if (!incomingIndicesMatch) return;
+
+    const movCount = Array.isArray(subtask.mov_items)
+      ? subtask.mov_items.length
+      : 0;
+    const incomingIndices = incomingIndicesMatch[1]
+      .split(",")
+      .filter(Boolean)
+      .map(Number);
+    if (
+      incomingIndices.some(
+        (index) =>
+          !Number.isInteger(index) || index < 0 || index >= movCount,
+      )
+    ) {
+      throw new BadRequestException(
+        "MOV progress contains an item that does not exist on this subtask.",
+      );
+    }
+
+    const parseOwnership = (value: string | null | undefined) => {
+      const match = value?.match(/\[ownership:([^\]]+)\]/);
+      if (!match) return {};
+      return Object.fromEntries(
+        match[1]
+          .split(",")
+          .map((pair) => pair.split("="))
+          .filter(
+            ([index, userId]) =>
+              Number.isInteger(Number(index)) &&
+              Number.isInteger(Number(userId)),
+          )
+          .map(([index, userId]) => [Number(index), Number(userId)]),
+      ) as Record<number, number>;
+    };
+    const existingOwnership = parseOwnership(subtask.last_progress_notes);
+    const incomingOwnership = parseOwnership(notes);
+    const currentUserId = Number(currentUser.id);
+
+    Object.entries(incomingOwnership).forEach(([index, userId]) => {
+      const previousOwner = existingOwnership[Number(index)];
+      if (
+        Number(userId) !== currentUserId &&
+        Number(userId) !== Number(previousOwner)
+      ) {
+        throw new ForbiddenException(
+          "You cannot assign MOV progress to another user.",
+        );
+      }
+      if (
+        previousOwner &&
+        Number(previousOwner) !== currentUserId &&
+        Number(userId) !== Number(previousOwner)
+      ) {
+        throw new ForbiddenException(
+          "You cannot change MOV progress owned by another assignee.",
+        );
+      }
+    });
+
+    incomingIndices.forEach((index) => {
+      const previousOwner = existingOwnership[index];
+      if (previousOwner && Number(previousOwner) !== currentUserId) {
+        if (
+          incomingOwnership[index] !== undefined &&
+          Number(incomingOwnership[index]) !== Number(previousOwner)
+        ) {
+          throw new ForbiddenException(
+            "You cannot change MOV progress owned by another assignee.",
+          );
+        }
+      }
+    });
+  }
+
   async createSubtask(
     taskId: number,
     dto: CreateSubtaskDto,
@@ -7141,12 +7326,13 @@ export class TasksService implements OnModuleInit {
   ): Promise<TaskSubtask> {
     const task = await this.findOne(taskId, currentUser);
 
-    // Permission enforcement: Only Admins, Task Creators, or Task Assignees can add subtasks
     const isAdmin = this.isSubtaskUserAdmin(currentUser);
     const isCreator = this.isSubtaskTaskCreator(task, currentUser);
-    const isTaskAssignee = this.isSubtaskTaskAssignee(task, currentUser);
+    const permissions = await this.getTaskPermissionsForUser(currentUser);
+    const canCreate =
+      permissions.canCreate || (isCreator && permissions.canUpdate);
 
-    if (!isAdmin && !isCreator && !isTaskAssignee) {
+    if (!isAdmin && !canCreate) {
       throw new ForbiddenException(
         "You do not have permission to add subtasks to this task.",
       );
@@ -7323,46 +7509,99 @@ export class TasksService implements OnModuleInit {
 
     const isAdmin = this.isSubtaskUserAdmin(currentUser);
     const isCreator = this.isSubtaskTaskCreator(task, currentUser);
-    const isSubtaskCreator = Number(subtask.created_by_id) === Number(currentUser.id);
     const isSubtaskAssignee = this.isSubtaskAssignee(subtask, currentUser, task);
-    const isTaskAssignee = this.isSubtaskTaskAssignee(task, currentUser);
+    const isParentAssignee = this.isSubtaskTaskAssignee(task, currentUser);
+    const permissions = await this.getTaskPermissionsForUser(currentUser);
+    const canManage =
+      isAdmin ||
+      (permissions.canUpdate &&
+        ((!isSubtaskAssignee && !isParentAssignee) || isCreator));
+    const isAssignmentChange =
+      dto.assigned_user_ids !== undefined ||
+      dto.assigned_users_meta !== undefined;
+    const canAssign =
+      permissions.canAssign ||
+      (permissions.canUpdate &&
+        ((!isSubtaskAssignee && !isParentAssignee) || isCreator));
+    const canAssignOnly =
+      isAssignmentChange &&
+      canAssign &&
+      Object.keys(dto).every((key) =>
+        ["assigned_user_ids", "assigned_users_meta"].includes(key),
+      );
+    const isStatusTransitionOnly =
+      dto.status !== undefined &&
+      dto.status !== subtask.status &&
+      Object.keys(dto).every((key) =>
+        ["status", "reason", "notes", "force_complete", "admin_override"].includes(
+          key,
+        ),
+      );
 
-    if (!isAdmin && !isCreator && !isSubtaskCreator && !isSubtaskAssignee && !isTaskAssignee) {
+    if (
+      !canManage &&
+      !isSubtaskAssignee &&
+      !canAssignOnly &&
+      !isStatusTransitionOnly
+    ) {
       throw new ForbiddenException(
         "You do not have permission to update this subtask.",
       );
     }
 
-    // Role-based restrictions: Assignees cannot modify hierarchy, reassignment, or priority
-    const isManagerRole = isAdmin || isCreator;
-    if (!isManagerRole) {
-      if (
-        dto.parent_subtask_id !== undefined &&
-        dto.parent_subtask_id !== subtask.parent_subtask_id
-      ) {
-        throw new ForbiddenException(
-          "Only task creators and administrators can alter the subtask hierarchy or reassign parents.",
-        );
-      }
-      if (
-        dto.assigned_user_ids !== undefined ||
-        dto.assigned_users_meta !== undefined
-      ) {
-        throw new ForbiddenException(
-          "Only task creators and administrators can reassign subtask members.",
-        );
-      }
-      if (dto.priority !== undefined && dto.priority !== subtask.priority) {
-        throw new ForbiddenException(
-          "Only task creators and administrators can change subtask priority.",
-        );
-      }
+    if (
+      isAssignmentChange &&
+      !isAdmin &&
+      !canAssign
+    ) {
+      throw new ForbiddenException(
+        "You do not have permission to reassign this subtask.",
+      );
+    }
+    if (
+      isAssignmentChange &&
+      [TaskStatus.COMPLETED, TaskStatus.CLOSED, TaskStatus.CANCELLED].includes(
+        subtask.status,
+      )
+    ) {
+      throw new ForbiddenException(
+        "Completed, closed, or cancelled subtasks cannot be reassigned.",
+      );
     }
 
-    // Role-based restrictions: When subtask is COMPLETED or CLOSED, actions are locked for Assignees
+    const managerOnlyFields: Array<keyof UpdateSubtaskDto> = [
+      "title",
+      "description",
+      "parent_subtask_id",
+      "priority",
+      "start_date",
+      "due_date",
+      "completed_date",
+      "mov_items",
+    ];
+    if (
+      !canManage &&
+      managerOnlyFields.some((field) => dto[field] !== undefined)
+    ) {
+      throw new ForbiddenException(
+        "Subtask assignees can update work progress and status, but cannot edit subtask details or MOV definitions.",
+      );
+    }
+
+    if (dto.admin_override && !isAdmin) {
+      throw new ForbiddenException(
+        "Administrative status overrides can only be performed by administrators.",
+      );
+    }
+    if (dto.force_complete && !isAdmin) {
+      throw new ForbiddenException(
+        "Only administrators can force-complete a subtask.",
+      );
+    }
+
     if (
       (subtask.status === TaskStatus.COMPLETED || subtask.status === TaskStatus.CLOSED) &&
-      !isManagerRole
+      !canManage
     ) {
       if (dto.status !== undefined && dto.status !== subtask.status) {
         throw new ForbiddenException(
@@ -7376,6 +7615,30 @@ export class TasksService implements OnModuleInit {
       ) {
         throw new ForbiddenException(
           "Actions on completed or closed subtasks are locked for assignees.",
+        );
+      }
+    }
+
+    if (dto.last_progress_notes !== undefined) {
+      if (
+        isSubtaskAssignee &&
+        Array.isArray(subtask.mov_items) &&
+        subtask.mov_items.length > 0 &&
+        !dto.last_progress_notes.match(/\[indices:[^\]]*\]/)
+      ) {
+        throw new BadRequestException(
+          "MOV progress data must be included when updating subtask work notes.",
+        );
+      }
+      if (
+        isSubtaskAssignee ||
+        /\[indices:[^\]]*\]/.test(dto.last_progress_notes)
+      ) {
+        this.validateSubtaskMovProgressAccess(
+          subtask,
+          task,
+          dto.last_progress_notes,
+          currentUser,
         );
       }
     }
@@ -7417,6 +7680,7 @@ export class TasksService implements OnModuleInit {
       }
     }
 
+    const previousMovItems = subtask.mov_items || [];
     if (dto.title !== undefined) subtask.title = dto.title.trim();
     if (dto.description !== undefined) subtask.description = dto.description;
     if (dto.priority !== undefined) subtask.priority = dto.priority;
@@ -7430,34 +7694,55 @@ export class TasksService implements OnModuleInit {
       subtask.assigned_user_ids = dto.assigned_user_ids;
     if (dto.assigned_users_meta !== undefined)
       subtask.assigned_users_meta = dto.assigned_users_meta;
-    if (dto.mov_items !== undefined) subtask.mov_items = dto.mov_items;
+    if (dto.mov_items !== undefined) {
+      subtask.mov_items = dto.mov_items;
+      if (JSON.stringify(previousMovItems) !== JSON.stringify(dto.mov_items)) {
+        subtask.last_progress_notes = (subtask.last_progress_notes || "")
+          .replace(/\s*\[indices:[^\]]*\](?:\[ownership:[^\]]*\])?/, "")
+          .trim();
+        subtask.progress = 0;
+      }
+    }
     if (dto.progress !== undefined) subtask.progress = dto.progress;
-    if (dto.last_progress_notes !== undefined)
-      subtask.last_progress_notes = dto.last_progress_notes;
+    if (dto.last_progress_notes !== undefined) {
+      const mergedNotes = this.mergeMovProgressNotes(
+        subtask.last_progress_notes,
+        dto.last_progress_notes,
+        currentUser,
+      );
+      subtask.last_progress_notes = mergedNotes;
+      const indicesMatch = mergedNotes?.match(/\[indices:([^\]]*)\]/);
+      if (indicesMatch && Array.isArray(subtask.mov_items) && subtask.mov_items.length > 0) {
+        const checkedCount = indicesMatch[1].split(",").filter(Boolean).length;
+        subtask.progress = Math.round(
+          (checkedCount / subtask.mov_items.length) * 100,
+        );
+      }
+    }
 
     if (dto.status !== undefined && dto.status !== subtask.status) {
-      // Main task view rule: Only Task Creator or Admin can formally CLOSE a subtask
-      if (dto.status === TaskStatus.CLOSED) {
-        if (!isAdmin && !isCreator) {
-          throw new ForbiddenException(
-            "Only the task creator or administrator can formally close a subtask.",
-          );
-        }
+      const workflowTask = this.getSubtaskWorkflowTask(task, subtask);
+      const requestedStatus = dto.status;
+      this.validateStatusTransition(
+        workflowTask,
+        requestedStatus,
+        currentUser,
+        dto,
+      );
+      const nextStatus =
+        requestedStatus === TaskStatus.REJECTED
+          ? TaskStatus.IN_PROGRESS
+          : requestedStatus;
+      if (nextStatus !== requestedStatus) {
+        this.validateStatusTransition(
+          workflowTask,
+          nextStatus,
+          currentUser,
+          dto,
+        );
       }
 
-      // Main task view rule: Only Task Creator or Admin can REOPEN a completed or closed subtask
-      if (
-        (subtask.status === TaskStatus.CLOSED || subtask.status === TaskStatus.COMPLETED) &&
-        dto.status !== subtask.status
-      ) {
-        if (!isAdmin && !isCreator) {
-          throw new ForbiddenException(
-            "Only the task creator or administrator can reopen a completed or closed subtask.",
-          );
-        }
-      }
-
-      if (dto.status === TaskStatus.COMPLETED || dto.status === TaskStatus.CLOSED) {
+      if (nextStatus === TaskStatus.COMPLETED || nextStatus === TaskStatus.CLOSED) {
         // Block completing an intermediate parent subtask if nested subtasks are incomplete
         const incompleteNestedCount = await this.taskSubtaskRepo.count({
           where: {
@@ -7465,13 +7750,10 @@ export class TasksService implements OnModuleInit {
             status: Not(In([TaskStatus.COMPLETED, TaskStatus.CLOSED])),
           },
         });
-        const isAdmin =
-          currentUser.role === UserRole.SUPER_ADMIN ||
-          currentUser.role === UserRole.ADMIN;
         const isOverride = dto.admin_override || (isAdmin && dto.force_complete);
         if (incompleteNestedCount > 0 && !isOverride) {
           throw new BadRequestException(
-            `Cannot complete subtask because ${incompleteNestedCount} nested subtask(s) are incomplete.`,
+            `Cannot ${nextStatus === TaskStatus.CLOSED ? "close" : "complete"} subtask because ${incompleteNestedCount} nested subtask(s) are incomplete.`,
           );
         }
         subtask.completed_date = new Date();
@@ -7482,7 +7764,7 @@ export class TasksService implements OnModuleInit {
       ) {
         subtask.completed_date = null;
       }
-      subtask.status = dto.status;
+      subtask.status = nextStatus;
     }
 
     subtask.updated_by_id = Number(currentUser.id);
@@ -7533,14 +7815,19 @@ export class TasksService implements OnModuleInit {
       throw new NotFoundException(`Subtask with ID ${subtaskId} not found for this task.`);
     }
 
-    // Permission enforcement: Only Admins, Task Creators, or the Subtask Author can delete
     const isAdmin = this.isSubtaskUserAdmin(currentUser);
     const isCreator = this.isSubtaskTaskCreator(task, currentUser);
-    const isSubtaskCreator = Number(subtask.created_by_id) === Number(currentUser.id);
+    const isSubtaskAssignee = this.isSubtaskAssignee(subtask, currentUser, task);
+    const isParentAssignee = this.isSubtaskTaskAssignee(task, currentUser);
+    const permissions = await this.getTaskPermissionsForUser(currentUser);
 
-    if (!isAdmin && !isCreator && !isSubtaskCreator) {
+    if (
+      !isAdmin &&
+      (!permissions.canDelete ||
+        ((isSubtaskAssignee || isParentAssignee) && !isCreator))
+    ) {
       throw new ForbiddenException(
-        "Only task creators, administrators, or the subtask author can delete this subtask.",
+        "You do not have permission to delete this subtask.",
       );
     }
 

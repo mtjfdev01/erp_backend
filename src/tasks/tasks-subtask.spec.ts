@@ -348,21 +348,23 @@ describe("TasksService Subtasking Mechanism", () => {
       expect(mockTaskSubtaskRepo.delete).not.toHaveBeenCalled();
     });
 
-    it("should allow subtask deletion if user is the subtask author", async () => {
+    it("should not grant delete permission to the subtask author", async () => {
       mockTaskSubtaskRepo.findOne.mockResolvedValue({
         id: 81,
         task_id: 10,
         title: "Authored Subtask",
         created_by_id: 2, // Created by User 2
       });
-      mockTaskSubtaskRepo.count
-        .mockResolvedValueOnce(0) // 0 children
-        .mockResolvedValueOnce(0)
-        .mockResolvedValueOnce(0);
+      (service as any).getTaskPermissionsForUser.mockResolvedValueOnce({
+        canUpdate: false,
+        canDelete: false,
+        canAssign: false,
+      });
 
-      const result = await (service as TasksService).deleteSubtask(10, 81, mockAssigneeOnly);
-      expect(result.deleted).toBe(true);
-      expect(mockTaskSubtaskRepo.delete).toHaveBeenCalledWith(81);
+      await expect(
+        (service as TasksService).deleteSubtask(10, 81, mockAssigneeOnly),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockTaskSubtaskRepo.delete).not.toHaveBeenCalled();
     });
 
     it("should reject assignee attempting to change priority or reassign members", async () => {
@@ -394,6 +396,86 @@ describe("TasksService Subtasking Mechanism", () => {
           mockAssigneeOnly,
         ),
       ).rejects.toThrow(ForbiddenException);
+    });
+
+    it("should require update permission for the parent creator to edit subtask details", async () => {
+      (service as any).getTaskPermissionsForUser.mockResolvedValueOnce({
+        canUpdate: false,
+        canDelete: false,
+        canAssign: false,
+      });
+      mockTaskSubtaskRepo.findOne.mockResolvedValue({
+        id: 94,
+        task_id: 10,
+        title: "Existing title",
+        created_by_id: 1,
+        assigned_user_ids: [2],
+      });
+
+      await expect(
+        (service as TasksService).updateSubtask(
+          10,
+          94,
+          { title: "Changed title" },
+          mockUser,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it("should allow assignment with assign permission without update permission", async () => {
+      const taskManager: User = {
+        id: 3,
+        role: UserRole.USER,
+        department: Department.STORE,
+      } as any;
+      (service as any).getTaskPermissionsForUser.mockResolvedValueOnce({
+        canUpdate: false,
+        canDelete: false,
+        canAssign: true,
+      });
+      mockTaskSubtaskRepo.findOne.mockResolvedValue({
+        id: 95,
+        task_id: 10,
+        title: "Assignable subtask",
+        assigned_user_ids: [2],
+      });
+
+      const updated = await (service as TasksService).updateSubtask(
+        10,
+        95,
+        { assigned_user_ids: [3] },
+        taskManager,
+      );
+
+      expect(updated.assigned_user_ids).toEqual([3]);
+    });
+
+    it("should allow an unassigned task editor to assign a subtask", async () => {
+      const taskEditor: User = {
+        id: 3,
+        role: UserRole.USER,
+        department: Department.STORE,
+      } as any;
+      (service as any).getTaskPermissionsForUser.mockResolvedValueOnce({
+        canUpdate: true,
+        canDelete: false,
+        canAssign: false,
+      });
+      mockTaskSubtaskRepo.findOne.mockResolvedValue({
+        id: 96,
+        task_id: 10,
+        title: "Assignable subtask",
+        assigned_user_ids: [2],
+      });
+
+      const updated = await (service as TasksService).updateSubtask(
+        10,
+        96,
+        { assigned_user_ids: [3] },
+        taskEditor,
+      );
+
+      expect(updated.assigned_user_ids).toEqual([3]);
     });
 
     it("should allow assignee to update their progress and status", async () => {
@@ -529,11 +611,167 @@ describe("TasksService Subtasking Mechanism", () => {
       const result = await (service as TasksService).updateSubtask(
         10,
         88,
-        { status: TaskStatus.IN_PROGRESS },
+        { status: TaskStatus.IN_PROGRESS, reason: "Reopen for revisions" },
         mockUser, // creator
       );
 
       expect(result.status).toBe(TaskStatus.IN_PROGRESS);
+    });
+
+    it("should allow an assignee to update only MOV completion, not MOV definitions", async () => {
+      const existing = {
+        id: 89,
+        task_id: 10,
+        title: "Subtask with MOV",
+        status: TaskStatus.IN_PROGRESS,
+        progress: 0,
+        created_by_id: 1,
+        assigned_user_ids: [2],
+        mov_items: ["Check document", "Upload photo"],
+      };
+      mockTaskSubtaskRepo.findOne.mockResolvedValue({ ...existing });
+
+      await expect(
+        (service as TasksService).updateSubtask(
+          10,
+          89,
+          { mov_items: ["Changed definition"] },
+          mockAssigneeOnly,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      const updated = await (service as TasksService).updateSubtask(
+        10,
+        89,
+        {
+          last_progress_notes:
+            "Completed one item. [indices:0][ownership:0=2]",
+        },
+        mockAssigneeOnly,
+      );
+
+      expect(updated.mov_items).toEqual(existing.mov_items);
+      expect(updated.progress).toBe(50);
+      expect(updated.last_progress_notes).toContain("[indices:0]");
+    });
+
+    it("should reject a parent assignee's work update when the subtask is explicitly assigned to someone else", async () => {
+      const parentAssignee: User = {
+        id: 3,
+        role: UserRole.USER,
+        department: Department.STORE,
+      } as any;
+      jest.spyOn(service as any, "findOne").mockResolvedValueOnce({
+        ...mockTask,
+        assigned_user_ids: [3],
+      });
+      (service as any).getTaskPermissionsForUser.mockResolvedValueOnce({
+        canUpdate: true,
+        canDelete: false,
+        canAssign: false,
+      });
+      mockTaskSubtaskRepo.findOne.mockResolvedValue({
+        id: 90,
+        task_id: 10,
+        title: "Explicitly assigned subtask",
+        status: TaskStatus.IN_PROGRESS,
+        assigned_user_ids: [2],
+      });
+
+      await expect(
+        (service as TasksService).updateSubtask(
+          10,
+          90,
+          { progress: 50 },
+          parentAssignee,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it("should require subtask assignment for the MOV progress endpoint", async () => {
+      mockTaskSubtaskRepo.findOne.mockResolvedValue({
+        id: 92,
+        task_id: 10,
+        assigned_user_ids: [2],
+        mov_items: ["Check document", "Upload photo"],
+      });
+      jest
+        .spyOn(service as any, "findOneSubtask")
+        .mockResolvedValue({ id: "subtask-92" });
+
+      const updated = await (service as TasksService).updateProgress(
+        "subtask-92",
+        {
+          progress: 50,
+          notes: "Completed one item. [indices:0][ownership:0=2]",
+        },
+        mockAssigneeOnly,
+      );
+
+      expect(mockTaskSubtaskRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          progress: 50,
+          last_progress_notes: expect.stringContaining("[indices:0]"),
+        }),
+      );
+      expect(updated).toEqual({ id: "subtask-92" });
+    });
+
+    it("should reject MOV progress updates from a user not assigned to the subtask", async () => {
+      mockTaskSubtaskRepo.findOne.mockResolvedValue({
+        id: 93,
+        task_id: 10,
+        assigned_user_ids: [2],
+        mov_items: ["Check document"],
+      });
+
+      await expect(
+        (service as TasksService).updateProgress(
+          "subtask-93",
+          { progress: 100, notes: "Complete: 1 of 1 [indices:0][ownership:0=3]" },
+          {
+            id: 3,
+            role: UserRole.USER,
+            department: Department.STORE,
+          } as any,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockTaskSubtaskRepo.save).not.toHaveBeenCalled();
+    });
+
+    it("should only allow configured approvers to approve an approval-workflow subtask", async () => {
+      const unlistedApprover: User = {
+        id: 4,
+        role: UserRole.USER,
+        department: Department.STORE,
+      } as any;
+      (service as any).getTaskPermissionsForUser.mockResolvedValueOnce({
+        canUpdate: false,
+        canDelete: false,
+        canAssign: false,
+        canApprove: true,
+      });
+      jest.spyOn(service as any, "findOne").mockResolvedValueOnce({
+        ...mockTask,
+        workflow_type: TaskWorkflowType.APPROVAL_REQUIRED,
+        approval_required_user_ids: [5],
+      });
+      mockTaskSubtaskRepo.findOne.mockResolvedValue({
+        id: 91,
+        task_id: 10,
+        title: "Approval subtask",
+        status: TaskStatus.PENDING_APPROVAL,
+        assigned_user_ids: [2],
+      });
+
+      await expect(
+        (service as TasksService).updateSubtask(
+          10,
+          91,
+          { status: TaskStatus.APPROVED },
+          unlistedApprover,
+        ),
+      ).rejects.toThrow(ForbiddenException);
     });
   });
 });

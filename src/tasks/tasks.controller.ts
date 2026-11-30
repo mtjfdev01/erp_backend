@@ -731,6 +731,8 @@ export class TasksController {
   @RequiredPermissions([
     "tasking.tasks.update",
     "tasks.update",
+    "tasking.tasks.assign",
+    "tasks.assign",
     "super_admin",
   ])
   async updateSubtask(
@@ -746,8 +748,13 @@ export class TasksController {
 
   @Post(":id/subtasks/:subtaskId/status-transition")
   @RequiredPermissions([
-    "tasking.tasks.update",
-    "tasks.update",
+    UserRole.SUPER_ADMIN,
+    UserRole.ADMIN,
+    UserRole.DEPT_HEAD,
+    UserRole.MANAGER,
+    UserRole.USER,
+    "tasking.tasks.view",
+    "tasks.view",
     "super_admin",
   ])
   async transitionSubtaskStatus(
@@ -768,11 +775,10 @@ export class TasksController {
 
   @Delete(":id/subtasks/:subtaskId")
   @RequiredPermissions([
-    "tasking.tasks.update",
-    "tasks.update",
     "tasking.tasks.delete",
     "tasks.delete",
     "super_admin",
+    "admin",
   ])
   async deleteSubtask(
     @Param("id") id: string,
