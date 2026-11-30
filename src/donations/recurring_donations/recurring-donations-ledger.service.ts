@@ -33,7 +33,12 @@ import {
   resolvePrepaidPeriodCount,
   resolveSubscriptionPrepaidPeriodKeys,
 } from "./recurring-prepaid.util";
-import { resolveRecurringStartDateForStorage } from "./recurring-billing-date.util";
+import {
+  getPktDateString,
+  isMinMonthlyGapSatisfiedFromDate,
+  MIN_MONTHLY_RECURRING_GAP_DAYS,
+  resolveRecurringStartDateForStorage,
+} from "./recurring-billing-date.util";
 import { resolveRecurringReferrerUserId } from "./recurring-referrer.util";
 import { User } from "src/users/user.entity";
 import {
@@ -1926,6 +1931,32 @@ export class RecurringDonationsLedgerService {
     return Boolean(row);
   }
 
+  /**
+   * Latest completed installment payment time for a subscription
+   * (paid_at, else created_at). Used for the 20-day reminder gap.
+   */
+  async getLastCompletedInstallmentPaidAt(
+    subscriptionId: number,
+  ): Promise<Date | null> {
+    if (!subscriptionId) return null;
+    const row = await this.recurringDonationRepo
+      .createQueryBuilder("inst")
+      .select(["inst.id", "inst.paid_at", "inst.created_at"])
+      .where("inst.parent_id = :parentId", { parentId: subscriptionId })
+      .andWhere("inst.record_type = :type", { type: "installment" })
+      .andWhere("inst.is_archived = false")
+      .andWhere("LOWER(COALESCE(inst.status, '')) IN (:...statuses)", {
+        statuses: ["completed", "paid", "success"],
+      })
+      .orderBy("inst.paid_at", "DESC", "NULLS LAST")
+      .addOrderBy("inst.created_at", "DESC")
+      .addOrderBy("inst.id", "DESC")
+      .getOne();
+    if (!row) return null;
+    const paid = row.paid_at || row.created_at;
+    return paid ? new Date(paid) : null;
+  }
+
   async isPrepaidCoverageFullySettled(
     subscription: Pick<
       RecurringDonation,
@@ -2354,6 +2385,17 @@ export class RecurringDonationsLedgerService {
 
     if (!subscription.donor_id) {
       throw new BadRequestException("Subscription has no donor linked");
+    }
+
+    const lastPaidAt = await this.getLastCompletedInstallmentPaidAt(
+      subscriptionId,
+    );
+    if (
+      !isMinMonthlyGapSatisfiedFromDate(getPktDateString(), lastPaidAt)
+    ) {
+      throw new BadRequestException(
+        `Next installment payment link requires at least ${MIN_MONTHLY_RECURRING_GAP_DAYS} days after the last paid installment`,
+      );
     }
 
     const dues = await this.ensurePeriodDuesForSubscription(subscription);

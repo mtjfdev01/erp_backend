@@ -154,6 +154,11 @@ export class RecurringReminderLogsService {
         donor_id: Number(filters.donor_id),
       });
     }
+    if (filters.recurring_donation_id) {
+      qb.andWhere("log.recurring_donation_id = :recurring_donation_id", {
+        recurring_donation_id: Number(filters.recurring_donation_id),
+      });
+    }
     if (filters.date) {
       qb.andWhere("DATE(log.created_at) = :date", { date: filters.date });
     }

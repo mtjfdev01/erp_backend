@@ -251,6 +251,26 @@ export function getMonthlyEarlyReminderDedupeKey(periodKey: string): string {
 }
 
 /**
+ * Whether `targetYmd` is at least {@link MIN_MONTHLY_RECURRING_GAP_DAYS}
+ * after `fromDate` (PKT calendar days). Missing `fromDate` → eligible.
+ */
+export function isMinMonthlyGapSatisfiedFromDate(
+  targetYmd: string,
+  fromDate: Date | string | null | undefined,
+  minGapDays: number = MIN_MONTHLY_RECURRING_GAP_DAYS,
+): boolean {
+  if (!fromDate) return true;
+  const trimmed = String(targetYmd || "").trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
+  const ref =
+    fromDate instanceof Date ? fromDate : new Date(String(fromDate));
+  if (Number.isNaN(ref.getTime())) return true;
+  const daysSince = calendarDaysFromReferenceToYmd(trimmed, ref);
+  if (!Number.isFinite(daysSince)) return true;
+  return daysSince >= minGapDays;
+}
+
+/**
  * Whether `billingYmd` is an eligible monthly billing date for this subscription
  * (first billing date reached + min gap from signup).
  */
@@ -270,17 +290,13 @@ export function isSubscriptionBillingDateEligible(
     return false;
   }
 
-  if (subscription?.created_at) {
-    const daysSince = calendarDaysFromReferenceToYmd(
+  if (
+    !isMinMonthlyGapSatisfiedFromDate(
       trimmedBilling,
-      new Date(subscription.created_at),
-    );
-    if (
-      Number.isFinite(daysSince) &&
-      daysSince < MIN_MONTHLY_RECURRING_GAP_DAYS
-    ) {
-      return false;
-    }
+      subscription?.created_at || null,
+    )
+  ) {
+    return false;
   }
 
   return true;
