@@ -1645,6 +1645,8 @@ export class TasksService implements OnModuleInit {
         mov_items: movItemsFromDto.length > 0 ? movItemsFromDto : null,
         source: dto.source || null,
         source_id: dto.source_id != null ? Number(dto.source_id) : null,
+        source_chat_id: dto.source_chat_id || null,
+        source_message_id: dto.source_message_id || null,
       });
 
       delete (task as any).activities;
