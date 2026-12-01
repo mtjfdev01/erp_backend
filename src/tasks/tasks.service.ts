@@ -11,6 +11,7 @@ import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, SelectQueryBuilder, IsNull, Not, Brackets, In } from "typeorm";
 import {
   Task,
+  TaskPriority,
   TaskStatus,
   TaskWorkflowType,
   TaskType,
@@ -20,12 +21,15 @@ import {
   TaskNotification,
   TaskNotificationType,
 } from "./entities/task-notification.entity";
+import { TaskSubtask } from "./entities/task-subtask.entity";
 import { TaskAttachment } from "./entities/task-attachment.entity";
 import { TaskComment } from "./entities/task-comment.entity";
 import { TaskActivity } from "./entities/task-activity.entity";
 import { TaskTimeEntry } from "./entities/task-time-entry.entity";
 import { CreateTaskDto } from "./dto/create-task.dto";
 import { UpdateTaskDto } from "./dto/update-task.dto";
+import { CreateSubtaskDto } from "./dto/create-subtask.dto";
+import { UpdateSubtaskDto } from "./dto/update-subtask.dto";
 import { AssignTaskDto } from "./dto/assign-task.dto";
 import { ApproveTaskDto } from "./dto/approve-task.dto";
 import { AddAttachmentDto } from "./dto/add-attachment.dto";
@@ -116,6 +120,20 @@ export class TasksService implements OnModuleInit {
             WHERE (reported_to_ids IS NULL OR cardinality(reported_to_ids) = 0)
               AND reported_to IS NOT NULL AND cardinality(reported_to) > 0;
           END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns 
+            WHERE table_name = 'tasks' AND column_name = 'subtasks_total_count'
+          ) THEN
+            ALTER TABLE tasks ADD COLUMN subtasks_total_count integer DEFAULT 0;
+          END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns 
+            WHERE table_name = 'tasks' AND column_name = 'subtasks_completed_count'
+          ) THEN
+            ALTER TABLE tasks ADD COLUMN subtasks_completed_count integer DEFAULT 0;
+          END IF;
         END $$;
       `);
     } catch (err: any) {
@@ -144,6 +162,8 @@ export class TasksService implements OnModuleInit {
     private readonly dueReminderRepo: Repository<TaskDueReminder>,
     @InjectRepository(TaskDueDateExtension)
     private readonly extensionRepo: Repository<TaskDueDateExtension>,
+    @InjectRepository(TaskSubtask)
+    private readonly taskSubtaskRepo: Repository<TaskSubtask>,
     private readonly emailService: EmailService,
     private readonly taskExtensionNotificationService: TaskExtensionNotificationService,
     private readonly permissionsService: PermissionsService,
@@ -649,6 +669,22 @@ export class TasksService implements OnModuleInit {
       }
     }
 
+    // Decision #3: Block completing or closing a parent task if any of its subtasks are incomplete
+    if (nextStatus === TaskStatus.COMPLETED || nextStatus === TaskStatus.CLOSED) {
+      const totalSubtasks = Number(task.subtasks_total_count || 0);
+      const completedSubtasks = Number(task.subtasks_completed_count || 0);
+      if (totalSubtasks > 0 && completedSubtasks < totalSubtasks) {
+        const isAllowedOverride =
+          options?.admin_override || (isAdmin && options?.force_complete);
+        if (!isAllowedOverride) {
+          const incomplete = totalSubtasks - completedSubtasks;
+          throw new BadRequestException(
+            `Cannot ${nextStatus === TaskStatus.CLOSED ? "close" : "complete"} parent task because ${incomplete} subtask(s) are incomplete. Complete all subtasks first or use administrative override.`,
+          );
+        }
+      }
+    }
+
     // C. Approved to Completed (APPROVED -> COMPLETED)
     if (oldStatus === TaskStatus.APPROVED && nextStatus === TaskStatus.COMPLETED) {
       if (!isAssignee && !isAdmin) {
@@ -917,17 +953,14 @@ export class TasksService implements OnModuleInit {
     const existing = await this.taskApprovalRepo.findOne({
       where: { task_id: task.id },
     });
-    let approvalStatus = existing?.approval_status ?? null;
+    let approvalStatus: TaskStatus | null = null;
     if (approvalStatusCandidates.includes(task.status)) {
       approvalStatus = task.status;
-    } else if (task.status === TaskStatus.CLOSED) {
-      approvalStatus = existing?.approval_status ?? null;
     } else if (
-      task.status === TaskStatus.IN_PROGRESS &&
-      ((task.rejected_by_id && task.rejected_by_id.length > 0) ||
-        existing?.approval_status === TaskStatus.REJECTED)
+      task.status === TaskStatus.CLOSED &&
+      existing?.approval_status === TaskStatus.APPROVED
     ) {
-      approvalStatus = TaskStatus.REJECTED;
+      approvalStatus = TaskStatus.APPROVED;
     } else {
       approvalStatus = null;
     }
@@ -1016,6 +1049,22 @@ export class TasksService implements OnModuleInit {
     // Match if user is among any of the multiple reporting managers assigned to this task
     qb.orWhere(
       "(task.reported_to @> ARRAY[:userId]::int[] OR task.reported_to_ids @> ARRAY[:userId]::int[])",
+      { userId: user.id },
+    );
+
+    // Subtask Assignee Involvement: See tasks where user is assigned to any subtask
+    qb.orWhere(
+      `EXISTS (
+        SELECT 1 FROM task_subtasks sub
+        WHERE sub.task_id = task.id
+          AND (
+            sub.assigned_user_ids @> ARRAY[:userId]::int[]
+            OR EXISTS (
+              SELECT 1 FROM jsonb_array_elements(COALESCE(sub.assigned_users_meta, '[]'::jsonb)) AS sub_assignee
+              WHERE (sub_assignee->>'user_id')::int = :userId
+            )
+          )
+      )`,
       { userId: user.id },
     );
 
@@ -1138,12 +1187,27 @@ export class TasksService implements OnModuleInit {
   ): void {
     const workflowParam = `approvalWorkflow${paramSuffix}`;
     const userParam = `approvalUser${paramSuffix}`;
+    const excludedStatusesParam = `excludedApprovalStatuses${paramSuffix}`;
     qb.andWhere(`task.workflow_type = :${workflowParam}`, {
       [workflowParam]: TaskWorkflowType.APPROVAL_REQUIRED,
     });
     qb.andWhere(
       `task.approval_required_user_ids @> ARRAY[:${userParam}]::int[]`,
       { [userParam]: currentUser.id },
+    );
+    // Approval-based tasks should not appear in the Approver's Approvals tab before an approval request is submitted.
+    // Before submission, tasks remain in normal status (open, in_progress, blocked) and are not treated as pending approval.
+    qb.andWhere(
+      `task.status NOT IN (:...${excludedStatusesParam})`,
+      {
+        [excludedStatusesParam]: [
+          TaskStatus.DRAFT,
+          TaskStatus.OPEN,
+          TaskStatus.IN_PROGRESS,
+          TaskStatus.BLOCKED,
+          TaskStatus.CANCELLED,
+        ],
+      },
     );
   }
 
@@ -1788,6 +1852,186 @@ export class TasksService implements OnModuleInit {
     }
   }
 
+  private buildAssignedSubtasksQuery(
+    currentUser: User,
+    options: {
+      assigneeId?: number;
+      status?: string;
+      priority?: string;
+      department?: string;
+      projectName?: string;
+      search?: string;
+      startDate?: string;
+      endDate?: string;
+      exactDate?: string;
+      dueDate?: string;
+      scheduledDate?: string;
+      dateField?: string;
+    },
+  ): SelectQueryBuilder<TaskSubtask> {
+    const qb = this.taskSubtaskRepo
+      .createQueryBuilder("subtask")
+      .innerJoin("subtask.task", "parent_task");
+
+    const targetUserId = options.assigneeId
+      ? Number(options.assigneeId)
+      : Number(currentUser.id);
+
+    // 1. Assignee condition
+    qb.where(
+      new Brackets((dqb) => {
+        dqb.where("subtask.assigned_user_ids @> ARRAY[:subAssigneeId]::int[]", {
+          subAssigneeId: targetUserId,
+        });
+        dqb.orWhere(
+          "EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(subtask.assigned_users_meta, '[]'::jsonb)) AS sub_a WHERE (sub_a->>'user_id')::int = :subAssigneeId)",
+          { subAssigneeId: targetUserId },
+        );
+      }),
+    );
+
+    // 2. Status filter
+    if (options.status && String(options.status).trim() !== "") {
+      qb.andWhere("subtask.status = :subStatus", {
+        subStatus: String(options.status).trim().toLowerCase(),
+      });
+    }
+
+    // 3. Priority filter
+    if (options.priority && String(options.priority).trim() !== "") {
+      qb.andWhere("subtask.priority = :subPriority", {
+        subPriority: String(options.priority).trim().toLowerCase(),
+      });
+    }
+
+    // 4. Department filter (inherited from parent task)
+    if (options.department && String(options.department).trim() !== "") {
+      qb.andWhere("LOWER(parent_task.department::text) = :subDept", {
+        subDept: String(options.department).trim().toLowerCase(),
+      });
+    }
+
+    // 5. Project filter (inherited from parent task)
+    if (options.projectName && String(options.projectName).trim() !== "") {
+      qb.andWhere("parent_task.project_name = :subProjectName", {
+        subProjectName: String(options.projectName).trim(),
+      });
+    }
+
+    // 6. Search filter
+    if (options.search && String(options.search).trim() !== "") {
+      const term = `%${String(options.search).trim().toLowerCase()}%`;
+      qb.andWhere(
+        new Brackets((searchQb) => {
+          searchQb.where("LOWER(subtask.title) LIKE :subTerm", {
+            subTerm: term,
+          });
+          searchQb.orWhere("LOWER(subtask.description) LIKE :subTerm", {
+            subTerm: term,
+          });
+          searchQb.orWhere("LOWER(parent_task.title) LIKE :subTerm", {
+            subTerm: term,
+          });
+          searchQb.orWhere("LOWER(parent_task.project_name) LIKE :subTerm", {
+            subTerm: term,
+          });
+          searchQb.orWhere("LOWER(subtask.priority::text) LIKE :subTerm", {
+            subTerm: term,
+          });
+          searchQb.orWhere("LOWER(subtask.status::text) LIKE :subTerm", {
+            subTerm: term,
+          });
+          searchQb.orWhere("CAST(subtask.id AS TEXT) LIKE :subTerm", {
+            subTerm: term,
+          });
+          searchQb.orWhere("CAST(subtask.task_id AS TEXT) LIKE :subTerm", {
+            subTerm: term,
+          });
+        }),
+      );
+    }
+
+    // 7. Date filtering
+    const { dateField, dueDate, scheduledDate, exactDate, startDate, endDate } =
+      options;
+    if (dateField === "due_date" || dueDate || scheduledDate) {
+      const targetDate = scheduledDate || dueDate || exactDate;
+      if (targetDate) {
+        qb.andWhere("subtask.due_date = CAST(:subTargetDate AS date)", {
+          subTargetDate: targetDate,
+        });
+      } else {
+        if (startDate) {
+          qb.andWhere("subtask.due_date >= :subStartDate", {
+            subStartDate: startDate,
+          });
+        }
+        if (endDate) {
+          qb.andWhere("subtask.due_date <= CAST(:subEndDate AS date)", {
+            subEndDate: endDate,
+          });
+        }
+      }
+    } else {
+      if (startDate) {
+        qb.andWhere("subtask.created_at >= :subStartDate", {
+          subStartDate: startDate,
+        });
+      }
+      if (endDate) {
+        qb.andWhere("subtask.created_at <= :subEndDate", {
+          subEndDate: endDate,
+        });
+      }
+      if (exactDate) {
+        qb.andWhere("DATE(subtask.created_at) = :subExactDate", {
+          subExactDate: exactDate,
+        });
+      }
+    }
+
+    return qb;
+  }
+
+  private mapSubtaskToTaskItem(sub: TaskSubtask): any {
+    const parentTask = sub.task;
+    return {
+      id: `subtask-${sub.id}`,
+      raw_id: sub.id,
+      subtask_id: sub.id,
+      task_id: sub.task_id,
+      parent_task_id: sub.task_id,
+      parent_task_title: parentTask?.title || "",
+      is_subtask: true,
+      depth: sub.depth || 1,
+      title: sub.title,
+      description: sub.description,
+      department: parentTask?.department || "",
+      priority: sub.priority,
+      status: sub.status,
+      workflow_type: parentTask?.workflow_type || "standard",
+      project_name: parentTask?.project_name || "",
+      start_date: sub.start_date,
+      due_date: sub.due_date,
+      completed_date: sub.completed_date,
+      progress: sub.progress || 0,
+      mov_items: sub.mov_items || [],
+      created_by_id: sub.created_by_id,
+      created_by: sub.created_by,
+      assigned_user_ids: sub.assigned_user_ids || [],
+      assigned_users_meta: sub.assigned_users_meta || [],
+      created_at: sub.created_at,
+      updated_at: sub.updated_at,
+      subtasks_total_count: 0,
+      subtasks_completed_count: 0,
+      reported_to: null,
+      reported_to_ids: null,
+      reported_to_id: null,
+      reported_to_users: [],
+      subtask_raw: sub,
+    };
+  }
+
   async findAll(payload: any, currentUser?: User) {
     try {
       const page = +(payload?.pagination?.page || payload?.page || 1);
@@ -2040,6 +2284,11 @@ export class TasksService implements OnModuleInit {
               "EXISTS (SELECT 1 FROM jsonb_array_elements(task.assigned_users_meta) AS assignee WHERE LOWER(assignee->>'name') LIKE :searchTerm OR CAST(assignee->>'user_id' AS TEXT) LIKE :searchTerm)",
               { searchTerm: `%${searchTerm.toLowerCase()}%` },
             );
+            // Search in subtasks belonging to this task (Decision #5)
+            searchQb.orWhere(
+              "EXISTS (SELECT 1 FROM task_subtasks sub WHERE sub.task_id = task.id AND (LOWER(sub.title) LIKE :searchTerm OR LOWER(sub.description) LIKE :searchTerm))",
+              { searchTerm: `%${searchTerm.toLowerCase()}%` },
+            );
           }),
         );
 
@@ -2102,24 +2351,156 @@ export class TasksService implements OnModuleInit {
         "updated_at",
       ];
       const sortName = validSort.includes(sortField) ? sortField : "updated_at";
-      qb.orderBy(`task.${sortName}`, sortOrder as "ASC" | "DESC");
-
       const skip = (page - 1) * pageSize;
-      if (pageSize !== -1) {
-        qb.skip(skip).take(pageSize);
-      }
 
-      const [data, total] = await qb.getManyAndCount();
+      let data: any[] = [];
+      let total = 0;
+
+      if (viewTypeFilter === "assigned" && currentUser) {
+        // Query assigned subtasks
+        const subtaskQb = this.buildAssignedSubtasksQuery(currentUser, {
+          assigneeId: assigneeIdRaw ? Number(assigneeIdRaw) : undefined,
+          status: safeFilters.status,
+          priority: safeFilters.priority,
+          department: departmentFilter,
+          projectName: projectNameFilter,
+          search: searchTerm,
+          startDate,
+          endDate,
+          exactDate,
+          dueDate,
+          scheduledDate,
+          dateField,
+        });
+
+        // 1. Get candidate tasks (IDs and sort value)
+        const taskSortColumn = `task.${sortName}`;
+        const taskRawCandidates = await qb
+          .select(["task.id AS id", `${taskSortColumn} AS sort_val`])
+          .getRawMany();
+
+        // 2. Get candidate subtasks (IDs and sort value)
+        const subtaskSortColumn =
+          sortName === "department"
+            ? "parent_task.department"
+            : `subtask.${sortName}`;
+        const subtaskRawCandidates = await subtaskQb
+          .select(["subtask.id AS id", `${subtaskSortColumn} AS sort_val`])
+          .getRawMany();
+
+        // 3. Combine and sort
+        const combinedList: Array<{
+          kind: "task" | "subtask";
+          id: number;
+          sort_val: any;
+        }> = [
+          ...taskRawCandidates.map((r) => ({
+            kind: "task" as const,
+            id: Number(r.id),
+            sort_val: r.sort_val,
+          })),
+          ...subtaskRawCandidates.map((r) => ({
+            kind: "subtask" as const,
+            id: Number(r.id),
+            sort_val: r.sort_val,
+          })),
+        ];
+
+        combinedList.sort((a, b) => {
+          let valA = a.sort_val;
+          let valB = b.sort_val;
+
+          if (sortName === "priority") {
+            const prioWeight: Record<string, number> = {
+              critical: 4,
+              high: 3,
+              medium: 2,
+              low: 1,
+            };
+            valA = prioWeight[String(valA).toLowerCase()] || 0;
+            valB = prioWeight[String(valB).toLowerCase()] || 0;
+          } else if (
+            valA instanceof Date ||
+            valB instanceof Date ||
+            (typeof valA === "string" && !isNaN(Date.parse(valA))) ||
+            (typeof valB === "string" && !isNaN(Date.parse(valB)))
+          ) {
+            valA = valA ? new Date(valA).getTime() : 0;
+            valB = valB ? new Date(valB).getTime() : 0;
+          }
+
+          if (valA == null && valB == null) return 0;
+          if (valA == null) return 1;
+          if (valB == null) return -1;
+
+          if (valA < valB) return sortOrder === "ASC" ? -1 : 1;
+          if (valA > valB) return sortOrder === "ASC" ? 1 : -1;
+          return a.id - b.id;
+        });
+
+        total = combinedList.length;
+        const pageSlice =
+          pageSize === -1
+            ? combinedList
+            : combinedList.slice(skip, skip + pageSize);
+
+        const pageTaskIds = pageSlice
+          .filter((item) => item.kind === "task")
+          .map((item) => item.id);
+        const pageSubtaskIds = pageSlice
+          .filter((item) => item.kind === "subtask")
+          .map((item) => item.id);
+
+        const [loadedTasks, loadedSubtasks] = await Promise.all([
+          pageTaskIds.length > 0
+            ? this.taskRepo.find({ where: { id: In(pageTaskIds) } })
+            : Promise.resolve([]),
+          pageSubtaskIds.length > 0
+            ? this.taskSubtaskRepo.find({
+                where: { id: In(pageSubtaskIds) },
+                relations: ["task", "created_by"],
+              })
+            : Promise.resolve([]),
+        ]);
+
+        const taskMap = new Map<number, Task>();
+        loadedTasks.forEach((t) => taskMap.set(t.id, t));
+
+        const subtaskMap = new Map<number, any>();
+        loadedSubtasks.forEach((s) =>
+          subtaskMap.set(s.id, this.mapSubtaskToTaskItem(s)),
+        );
+
+        data = pageSlice
+          .map((item) => {
+            if (item.kind === "task") {
+              return taskMap.get(item.id);
+            } else {
+              return subtaskMap.get(item.id);
+            }
+          })
+          .filter(Boolean);
+      } else {
+        qb.orderBy(`task.${sortName}`, sortOrder as "ASC" | "DESC");
+        if (pageSize !== -1) {
+          qb.skip(skip).take(pageSize);
+        }
+        const [taskData, taskTotal] = await qb.getManyAndCount();
+        data = taskData;
+        total = taskTotal;
+      }
 
       // Hydrate multi-manager IDs and populate runtime `reported_to_users` array for all returned tasks.
       // This eliminates the need for storing duplicate user metadata in the database.
       const allReporterUserIds = new Set<number>();
       data.forEach((task) => {
-        const ids = this.getReporterIds(task);
-        task.reported_to = ids.length > 0 ? ids : null;
-        task.reported_to_ids = ids.length > 0 ? ids : null;
-        task.reported_to_id = ids.length > 0 ? ids[0] : null;
-        ids.forEach((id) => allReporterUserIds.add(id));
+        if (!task.is_subtask) {
+          const ids = this.getReporterIds(task);
+          task.reported_to = ids.length > 0 ? ids : null;
+          task.reported_to_ids = ids.length > 0 ? ids : null;
+          task.reported_to_id = ids.length > 0 ? ids[0] : null;
+          ids.forEach((id) => allReporterUserIds.add(id));
+        }
       });
       if (allReporterUserIds.size > 0) {
         const reporterUsers = await this.userRepo.find({
@@ -2128,20 +2509,22 @@ export class TasksService implements OnModuleInit {
         const reporterUserMap = new Map<number, User>();
         reporterUsers.forEach((u) => reporterUserMap.set(u.id, u));
         data.forEach((task) => {
-          const ids = task.reported_to || task.reported_to_ids || [];
-          if (Array.isArray(ids) && ids.length > 0) {
-            (task as any).reported_to_users = ids
-              .map((id) => reporterUserMap.get(Number(id)))
-              .filter(Boolean);
-          } else {
-            (task as any).reported_to_users = [];
+          if (!task.is_subtask) {
+            const ids = task.reported_to || task.reported_to_ids || [];
+            if (Array.isArray(ids) && ids.length > 0) {
+              (task as any).reported_to_users = ids
+                .map((id) => reporterUserMap.get(Number(id)))
+                .filter(Boolean);
+            } else {
+              (task as any).reported_to_users = [];
+            }
           }
         });
       }
 
       if (currentUser) {
         data.forEach((task) => {
-          if (!this.canViewAllMovs(task, currentUser)) {
+          if (!task.is_subtask && !this.canViewAllMovs(task, currentUser)) {
             this.filterMovItemsForUser(task, currentUser);
           }
         });
@@ -2262,6 +2645,11 @@ export class TasksService implements OnModuleInit {
               "EXISTS (SELECT 1 FROM jsonb_array_elements(task.assigned_users_meta) AS assignee WHERE LOWER(assignee->>'name') LIKE :searchTerm OR CAST(assignee->>'user_id' AS TEXT) LIKE :searchTerm)",
               { searchTerm: `%${searchTerm.toLowerCase()}%` },
             );
+            // Search in subtasks belonging to this task (Decision #5)
+            searchQb.orWhere(
+              "EXISTS (SELECT 1 FROM task_subtasks sub WHERE sub.task_id = task.id AND (LOWER(sub.title) LIKE :searchTerm OR LOWER(sub.description) LIKE :searchTerm))",
+              { searchTerm: `%${searchTerm.toLowerCase()}%` },
+            );
           }),
         );
       }
@@ -2306,7 +2694,25 @@ export class TasksService implements OnModuleInit {
             );
           }),
         );
-        assignedToMeCount = await assignedToMeQb.getCount();
+        const rootAssignedCount = await assignedToMeQb.getCount();
+        const subtaskAssignedCount = await this.buildAssignedSubtasksQuery(
+          currentUser,
+          {
+            assigneeId: assigneeIdRaw ? Number(assigneeIdRaw) : undefined,
+            status: countSafeFilters.status,
+            priority: countSafeFilters.priority,
+            department: departmentFilter,
+            projectName: projectNameFilter,
+            search: searchTerm,
+            startDate,
+            endDate,
+            exactDate,
+            dueDate,
+            scheduledDate,
+            dateField,
+          },
+        ).getCount();
+        assignedToMeCount = rootAssignedCount + subtaskAssignedCount;
 
         // The Task List team tab is limited to direct reports.
         if (currentUser?.id) {
@@ -3477,15 +3883,185 @@ export class TasksService implements OnModuleInit {
     }
   }
 
+  public resolveSubtaskId(id: number | string): number | null {
+    if (typeof id === "string") {
+      if (id.startsWith("subtask-")) {
+        const parsed = parseInt(id.replace("subtask-", ""), 10);
+        return isNaN(parsed) ? null : parsed;
+      }
+    }
+    return null;
+  }
+
+  async findOneSubtask(
+    subtaskId: number,
+    currentUser?: User,
+    options: { filterMov?: boolean } = {},
+  ): Promise<any> {
+    const subtask = await this.taskSubtaskRepo.findOne({
+      where: { id: subtaskId },
+      relations: [
+        "task",
+        "task.created_by",
+        "task.attachments",
+        "task.comments",
+        "task.comments.author",
+        "task.activities",
+        "task.activities.performed_by",
+        "parent_subtask",
+        "children",
+        "created_by",
+        "updated_by",
+      ],
+    });
+
+    if (!subtask) {
+      throw new NotFoundException("Subtask not found");
+    }
+
+    const parentTask = subtask.task;
+    if (!parentTask) {
+      throw new NotFoundException("Parent task for subtask not found");
+    }
+
+    const reporterIds = this.getReporterIds(parentTask);
+    let reportedToUsers: User[] = [];
+    if (reporterIds.length > 0) {
+      reportedToUsers = await this.userRepo.find({
+        where: { id: In(reporterIds) },
+      });
+    }
+
+    if (currentUser) {
+      const perms = await this.getTaskPermissionsForUser(currentUser);
+      const userId = Number(currentUser.id);
+      const isSuperAdmin =
+        currentUser.role === UserRole.SUPER_ADMIN ||
+        currentUser.role === UserRole.ADMIN;
+      const isParentCreator =
+        parentTask.created_by_id != null &&
+        Number(parentTask.created_by_id) === userId;
+      const isSubtaskCreator =
+        subtask.created_by_id != null &&
+        Number(subtask.created_by_id) === userId;
+      const isSubtaskAssignee = this.isSubtaskAssignee(subtask, currentUser, parentTask);
+      const isParentAssignee = this.isSubtaskTaskAssignee(parentTask, currentUser);
+      const isReporter = reporterIds.includes(userId);
+
+      if (
+        !perms.canView &&
+        !isSuperAdmin &&
+        !isParentCreator &&
+        !isSubtaskCreator &&
+        !isSubtaskAssignee &&
+        !isParentAssignee &&
+        !isReporter
+      ) {
+        throw new ForbiddenException("You do not have access to view this subtask");
+      }
+    }
+
+    const allComments = parentTask.comments || [];
+    const subtaskTag = `[Subtask #${subtask.id}`;
+    const comments = allComments.map((c) => ({
+      ...c,
+      is_subtask_comment: typeof c.content === "string" && c.content.includes(subtaskTag),
+    }));
+
+    const attachments = parentTask.attachments || [];
+
+    const activities = (parentTask.activities || []).filter((act: any) => {
+      const meta = act.metadata || {};
+      return !meta.subtask_id || Number(meta.subtask_id) === subtaskId;
+    });
+
+    const taskView: any = {
+      id: `subtask-${subtask.id}`,
+      raw_subtask_id: subtask.id,
+      title: subtask.title,
+      description: subtask.description || "",
+      status: subtask.status,
+      priority: subtask.priority,
+      depth: subtask.depth,
+      progress: subtask.progress || 0,
+      mov_items: subtask.mov_items || [],
+      start_date: subtask.start_date,
+      due_date: subtask.due_date,
+      completed_date: subtask.completed_date,
+      last_progress_notes: subtask.last_progress_notes,
+      created_at: subtask.created_at,
+      updated_at: subtask.updated_at,
+      created_by_id: subtask.created_by_id || parentTask.created_by_id,
+      created_by: subtask.created_by || parentTask.created_by,
+      updated_by_id: subtask.updated_by_id,
+      updated_by: subtask.updated_by,
+      assigned_user_ids:
+        Array.isArray(subtask.assigned_user_ids) && subtask.assigned_user_ids.length > 0
+          ? subtask.assigned_user_ids
+          : parentTask.assigned_user_ids || [],
+      assigned_users_meta:
+        Array.isArray(subtask.assigned_users_meta) && subtask.assigned_users_meta.length > 0
+          ? subtask.assigned_users_meta
+          : parentTask.assigned_users_meta || [],
+      department: parentTask.department,
+      project_id: parentTask.project_id,
+      project: (parentTask as any).project,
+      workflow_type: parentTask.workflow_type || TaskWorkflowType.APPROVAL_REQUIRED,
+      approval_required_user_ids:
+        parentTask.approval_required_user_ids ||
+        (parentTask.created_by_id ? [parentTask.created_by_id] : []),
+      reported_to: reporterIds.length > 0 ? reporterIds : null,
+      reported_to_ids: reporterIds.length > 0 ? reporterIds : null,
+      reported_to_id: reporterIds.length > 0 ? reporterIds[0] : null,
+      reported_to_users: reportedToUsers,
+      is_subtask: true,
+      parent_task_id: parentTask.id,
+      parent_task: {
+        id: parentTask.id,
+        title: parentTask.title,
+        status: parentTask.status,
+        department: parentTask.department,
+        created_by_id: parentTask.created_by_id,
+        created_by: parentTask.created_by,
+        assigned_user_ids: parentTask.assigned_user_ids || [],
+        assigned_users_meta: parentTask.assigned_users_meta || [],
+      },
+      parent_subtask_id: subtask.parent_subtask_id,
+      parent_subtask: subtask.parent_subtask
+        ? {
+            id: subtask.parent_subtask.id,
+            title: subtask.parent_subtask.title,
+            status: subtask.parent_subtask.status,
+          }
+        : null,
+      comments,
+      attachments,
+      activities,
+      subtasks: subtask.children || [],
+    };
+
+    return taskView;
+  }
+
   async findOne(
-    id: number,
+    id: number | string,
     currentUser?: User,
     options: { filterMov?: boolean } = {},
   ): Promise<Task> {
     try {
+      const subtaskId = this.resolveSubtaskId(id);
+      if (subtaskId) {
+        return (await this.findOneSubtask(subtaskId, currentUser, options)) as any;
+      }
+
+      const numericId = typeof id === "number" ? id : parseInt(id, 10);
+      if (isNaN(numericId)) {
+        throw new NotFoundException("Invalid task ID");
+      }
+
       const qb = this.taskRepo
         .createQueryBuilder("task")
-        .where("task.id = :id", { id })
+        .where("task.id = :id", { id: numericId })
         .leftJoinAndSelect("task.attachments", "attachments")
         .leftJoin("attachments.uploaded_by", "attachment_uploaded_by")
         .addSelect("attachment_uploaded_by.id")
@@ -3498,6 +4074,12 @@ export class TasksService implements OnModuleInit {
 
       const task = await qb.getOne();
       if (!task) {
+        const subtask = await this.taskSubtaskRepo.findOne({
+          where: { id: numericId },
+        });
+        if (subtask) {
+          return (await this.findOneSubtask(numericId, currentUser, options)) as any;
+        }
         throw new NotFoundException("Task not found");
       }
 
@@ -3531,7 +4113,12 @@ export class TasksService implements OnModuleInit {
               .map((v) => Number(v))
               .filter((v) => !isNaN(v))
           : [];
-        const isAssignee = assignedIds.includes(userId);
+        const isMetaAssignee =
+          Array.isArray(task.assigned_users_meta) &&
+          task.assigned_users_meta.some(
+            (meta: any) => Number(meta.user_id) === userId,
+          );
+        const isAssignee = assignedIds.includes(userId) || isMetaAssignee;
         const isApprover = approverIds.includes(userId);
         const isReporterOrCreator =
           reporterIds.includes(userId) ||
@@ -3552,6 +4139,7 @@ export class TasksService implements OnModuleInit {
           currentUser.role === UserRole.SUPER_ADMIN ||
           currentUser.role === UserRole.ADMIN;
 
+        let isSubtaskAssignee = false;
         if (
           !perms.canView &&
           !isAdminRole &&
@@ -3559,6 +4147,33 @@ export class TasksService implements OnModuleInit {
           !isApprover &&
           !isReporterOrCreator &&
           !isManagerOfAssignee
+        ) {
+          isSubtaskAssignee =
+            (await this.taskSubtaskRepo
+              .createQueryBuilder("sub")
+              .where("sub.task_id = :taskId", { taskId: task.id })
+              .andWhere(
+                new Brackets((sb) => {
+                  sb.where("sub.assigned_user_ids @> ARRAY[:userId]::int[]", {
+                    userId,
+                  });
+                  sb.orWhere(
+                    "EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(sub.assigned_users_meta, '[]'::jsonb)) AS s_assignee WHERE (s_assignee->>'user_id')::int = :userId)",
+                    { userId },
+                  );
+                }),
+              )
+              .getCount()) > 0;
+        }
+
+        if (
+          !perms.canView &&
+          !isAdminRole &&
+          !isAssignee &&
+          !isApprover &&
+          !isReporterOrCreator &&
+          !isManagerOfAssignee &&
+          !isSubtaskAssignee
         ) {
           throw new ForbiddenException(
             "Insufficient permissions to view this task",
@@ -4078,11 +4693,32 @@ export class TasksService implements OnModuleInit {
   }
 
   async transitionStatus(
-    id: number,
+    id: number | string,
     dto: StatusTransitionDto,
     currentUser: User,
   ): Promise<Task> {
+    const subtaskId = this.resolveSubtaskId(id);
+    if (subtaskId) {
+      const subtask = await this.taskSubtaskRepo.findOne({
+        where: { id: subtaskId },
+      });
+      if (!subtask) throw new NotFoundException("Subtask not found");
+      await this.transitionSubtaskStatus(
+        subtask.task_id,
+        subtask.id,
+        dto,
+        currentUser,
+      );
+      return (await this.findOneSubtask(subtaskId, currentUser)) as any;
+    }
+
     const task = await this.findOne(id, currentUser, { filterMov: false });
+    if ((task as any).is_subtask) {
+      const stId = (task as any).raw_subtask_id;
+      const pId = (task as any).parent_task_id;
+      await this.transitionSubtaskStatus(pId, stId, dto, currentUser);
+      return (await this.findOneSubtask(stId, currentUser)) as any;
+    }
     
     // Centralized validation for transition, permissions, mandatory reasons, and overrides
     const validation = this.validateStatusTransition(
@@ -4103,7 +4739,7 @@ export class TasksService implements OnModuleInit {
     }
 
     const updated = await this.update(
-      id,
+      task.id,
       {
         status: targetStatus,
         reason: dto.reason || dto.notes,
@@ -4645,12 +5281,42 @@ export class TasksService implements OnModuleInit {
   }
 
   async getApprovalStateForTask(
-    taskId: number,
+    taskId: number | string,
     currentUser: User,
   ): Promise<TaskApproval | null> {
-    await this.findOne(taskId, currentUser);
+    const subtaskId = this.resolveSubtaskId(taskId);
+    if (subtaskId) {
+      const subtask = await this.taskSubtaskRepo.findOne({
+        where: { id: subtaskId },
+        relations: ["task"],
+      });
+      if (!subtask) return null;
+      return {
+        id: subtask.id,
+        task_id: subtask.task_id,
+        approval_status:
+          subtask.status === TaskStatus.PENDING_APPROVAL
+            ? "pending"
+            : subtask.status === TaskStatus.APPROVED ||
+              subtask.status === TaskStatus.COMPLETED
+            ? "approved"
+            : null,
+        approved_by_id: subtask.updated_by_id || null,
+        approval_required_user_ids:
+          subtask.task?.approval_required_user_ids ||
+          (subtask.task?.created_by_id ? [subtask.task.created_by_id] : []),
+        approvals_meta: [],
+      } as any;
+    }
+
+    const task = await this.findOne(taskId, currentUser);
+    if ((task as any).is_subtask) {
+      const rawSubtaskId = (task as any).raw_subtask_id;
+      return this.getApprovalStateForTask(`subtask-${rawSubtaskId}`, currentUser);
+    }
+    const numericId = typeof taskId === "number" ? taskId : parseInt(taskId, 10);
     const approval = await this.taskApprovalRepo.findOne({
-      where: { task_id: taskId },
+      where: { task_id: numericId },
     });
     return approval || null;
   }
@@ -4664,29 +5330,57 @@ export class TasksService implements OnModuleInit {
     }
     const qb = this.taskApprovalRepo
       .createQueryBuilder("ta")
-      .leftJoinAndSelect("ta.task", "task")
+      .innerJoinAndSelect("ta.task", "task")
       .where("ta.approval_required_user_ids @> ARRAY[:userId]::int[]", {
         userId,
       })
-      .andWhere("ta.approval_status IS NOT NULL");
+      .andWhere("ta.approval_status IS NOT NULL")
+      .andWhere("task.workflow_type = :wf", {
+        wf: TaskWorkflowType.APPROVAL_REQUIRED,
+      })
+      .andWhere("task.status NOT IN (:...excludedStatuses)", {
+        excludedStatuses: [
+          TaskStatus.DRAFT,
+          TaskStatus.OPEN,
+          TaskStatus.IN_PROGRESS,
+          TaskStatus.BLOCKED,
+          TaskStatus.CANCELLED,
+        ],
+      });
 
     const approvals = await qb.getMany();
     return approvals;
   }
 
   async addAttachment(
-    id: number,
+    id: number | string,
     dto: AddAttachmentDto,
     currentUser: User,
   ): Promise<TaskAttachment> {
     try {
-      const task = await this.findOne(id, currentUser);
+      const subtaskId = this.resolveSubtaskId(id);
+      let targetTaskId: number;
+      let description = dto.description;
+
+      if (subtaskId) {
+        const subtask = await this.taskSubtaskRepo.findOne({
+          where: { id: subtaskId },
+        });
+        if (!subtask) throw new NotFoundException("Subtask not found");
+        targetTaskId = subtask.task_id;
+        description = `[Subtask #${subtask.id}] ${dto.description || dto.file_name}`;
+      } else {
+        const numericId = typeof id === "number" ? id : parseInt(id, 10);
+        targetTaskId = numericId;
+      }
+
+      const task = await this.findOne(targetTaskId, currentUser);
       const att = this.attachmentRepo.create({
         task,
         file_name: dto.file_name,
         file_url: dto.file_url,
         file_type: dto.file_type,
-        description: dto.description,
+        description: description,
         is_initial: dto.is_initial || false,
         uploaded_by: currentUser,
       });
@@ -4753,12 +5447,28 @@ export class TasksService implements OnModuleInit {
   }
 
   async addComment(
-    id: number,
+    id: number | string,
     dto: AddCommentDto,
     currentUser: User,
   ): Promise<TaskComment> {
     try {
-      const task = await this.findOne(id, currentUser);
+      const subtaskId = this.resolveSubtaskId(id);
+      let targetTaskId: number;
+      let content = dto.content;
+
+      if (subtaskId) {
+        const subtask = await this.taskSubtaskRepo.findOne({
+          where: { id: subtaskId },
+        });
+        if (!subtask) throw new NotFoundException("Subtask not found");
+        targetTaskId = subtask.task_id;
+        content = `[Subtask #${subtask.id}: ${subtask.title}]\n${dto.content}`;
+      } else {
+        const numericId = typeof id === "number" ? id : parseInt(id, 10);
+        targetTaskId = numericId;
+      }
+
+      const task = await this.findOne(targetTaskId, currentUser);
       const mentionedUserIds = Array.from(
         new Set(
           (dto.mentioned_user_ids || [])
@@ -4768,7 +5478,7 @@ export class TasksService implements OnModuleInit {
       );
       const comment = this.commentRepo.create({
         task,
-        content: dto.content,
+        content: content,
         author: currentUser,
         mentioned_user_ids:
           mentionedUserIds.length > 0 ? mentionedUserIds : null,
@@ -4973,12 +5683,113 @@ export class TasksService implements OnModuleInit {
     return null;
   }
 
-  async updateProgress(
-    id: number,
+  private async updateSubtaskProgress(
+    subtaskId: number,
     payload: { progress: number; notes?: string },
     currentUser: User,
   ): Promise<Task> {
+    const subtask = await this.taskSubtaskRepo.findOne({
+      where: { id: subtaskId },
+    });
+    if (!subtask) throw new NotFoundException("Subtask not found");
+
+    const task = await this.findOne(subtask.task_id, currentUser);
+    this.validateSubtaskMovProgressAccess(
+      subtask,
+      task,
+      payload.notes,
+      currentUser,
+    );
+
+    let mergedNotes = subtask.last_progress_notes;
+    if (payload.notes !== undefined) {
+      const indicesMatch = payload.notes.match(/\[indices:([^\]]*)\]/);
+      if (indicesMatch) {
+        const indices = indicesMatch[1]
+          .split(",")
+          .filter(Boolean)
+          .map(Number);
+        const parseOwnership = (value: string | null | undefined) => {
+          const match = value?.match(/\[ownership:([^\]]+)\]/);
+          if (!match) return {};
+          return Object.fromEntries(
+            match[1]
+              .split(",")
+              .map((pair) => pair.split("="))
+              .filter(
+                ([index, userId]) =>
+                  Number.isInteger(Number(index)) &&
+                  Number.isInteger(Number(userId)),
+              )
+              .map(([index, userId]) => [Number(index), Number(userId)]),
+          ) as Record<number, number>;
+        };
+        const existingOwnership = parseOwnership(subtask.last_progress_notes);
+        const incomingOwnership = parseOwnership(payload.notes);
+        indices.forEach((index) => {
+          if (incomingOwnership[index] === undefined) {
+            incomingOwnership[index] =
+              existingOwnership[index] || Number(currentUser.id);
+          }
+        });
+        const ownershipText = Object.entries(incomingOwnership)
+          .filter(([index]) => indices.includes(Number(index)))
+          .sort(([left], [right]) => Number(left) - Number(right))
+          .map(([index, userId]) => `${index}=${userId}`)
+          .join(",");
+        const noteText = payload.notes
+          .replace(/\s*\[indices:[^\]]*\]/, "")
+          .replace(/\s*\[ownership:[^\]]*\]/, "")
+          .trim();
+        const normalizedNotes =
+          `${noteText}${noteText ? " " : ""}[indices:${indices.join(",")}]` +
+          (ownershipText ? `[ownership:${ownershipText}]` : "");
+        mergedNotes = this.mergeMovProgressNotes(
+          subtask.last_progress_notes,
+          normalizedNotes,
+          currentUser,
+        );
+      } else {
+        mergedNotes = payload.notes;
+      }
+    }
+
+    let progress = Math.min(100, Math.max(0, Number(payload.progress) || 0));
+    if (
+      mergedNotes &&
+      Array.isArray(subtask.mov_items) &&
+      subtask.mov_items.length > 0
+    ) {
+      const indicesMatch = mergedNotes.match(/\[indices:([^\]]*)\]/);
+      const checkedCount = indicesMatch && indicesMatch[1]
+        ? indicesMatch[1].split(",").filter(Boolean).length
+        : 0;
+      progress = Math.round((checkedCount / subtask.mov_items.length) * 100);
+    }
+
+    subtask.progress = progress;
+    if (mergedNotes !== undefined) subtask.last_progress_notes = mergedNotes;
+    subtask.updated_by_id = Number(currentUser.id);
+    await this.taskSubtaskRepo.save(subtask);
+    await this.recalculateSubtaskCounts(subtask.task_id);
+    return (await this.findOneSubtask(subtaskId, currentUser)) as any;
+  }
+
+  async updateProgress(
+    id: number | string,
+    payload: { progress: number; notes?: string },
+    currentUser: User,
+  ): Promise<Task> {
+    const subtaskId = this.resolveSubtaskId(id);
+    if (subtaskId) {
+      return this.updateSubtaskProgress(subtaskId, payload, currentUser);
+    }
+
     const task = await this.findOne(id, currentUser, { filterMov: false });
+    if ((task as any).is_subtask) {
+      const stId = (task as any).raw_subtask_id;
+      return this.updateSubtaskProgress(stId, payload, currentUser);
+    }
     this.validateMovProgressAccess(task, payload.notes, currentUser);
     const mergedNotes = this.mergeMovProgressNotes(
       task.last_progress_notes,
@@ -5204,8 +6015,10 @@ export class TasksService implements OnModuleInit {
       .sort(([a], [b]) => Number(a) - Number(b))
       .map(([index, userId]) => `${index}=${userId}`)
       .join(',');
-    const noteText = incomingNotes.split(' [indices:')[0];
-    return `${noteText} [indices:${mergedIndices.join(',')}]${ownership ? `[ownership:${ownership}]` : ''}`;
+    const noteText = incomingNotes
+      .replace(/\s*\[indices:[^\]]*\](?:\[ownership:[^\]]*\])?/, "")
+      .trim();
+    return `${noteText}${noteText ? " " : ""}[indices:${mergedIndices.join(",")}]${ownership ? `[ownership:${ownership}]` : ""}`;
   }
 
   async requestDueDateExtension(
@@ -5498,7 +6311,11 @@ export class TasksService implements OnModuleInit {
 
         // Day 1 & 2: Level 1 (Reporting Manager)
         // Day 3+: Level 2 (Department Head)
-        const targetLevel = overdueDays >= 3 ? 2 : 1;
+        // [TEMPORARILY DISABLED] Level 2 Escalation is temporarily disabled.
+        // Only Level 1 Overdue Escalation is active, sent exclusively to the task assignee.
+        // Preserved Level 2 logic for future reactivation:
+        // const targetLevel = overdueDays >= 3 ? 2 : 1;
+        const targetLevel = 1;
 
         const lastEscalatedDateStr = t.last_escalated_at
           ? dueDateToPktDateString(t.last_escalated_at)
@@ -5511,11 +6328,19 @@ export class TasksService implements OnModuleInit {
           continue;
         }
 
-        const reporterIds = this.getReporterIds(t);
+        // [TEMPORARILY DISABLED] Reporting manager resolution preserved for future reactivation:
+        // const reporterIds = this.getReporterIds(t);
         const assigneeIds = this.normalizeUserIds(
-          Array.isArray(t.assigned_user_ids) ? t.assigned_user_ids : [],
+          Array.isArray(t.assigned_user_ids) && t.assigned_user_ids.length > 0
+            ? t.assigned_user_ids
+            : Array.isArray(t.assigned_users_meta)
+              ? t.assigned_users_meta.map((m) => m?.user_id)
+              : [],
         );
 
+        // [TEMPORARILY DISABLED] Level 2 (Department Head) escalation recipient resolution.
+        // Preserved for future reactivation:
+        /*
         let deptHeadIds: number[] = [];
         if (targetLevel >= 2 && t.department) {
           const deptHeads = await this.userRepo.find({
@@ -5535,7 +6360,11 @@ export class TasksService implements OnModuleInit {
             deptHeadIds = admins.map((u) => u.id);
           }
         }
+        */
 
+        // [TEMPORARILY DISABLED] Multi-recipient resolution (reporting managers, department heads, creator).
+        // Preserved for future reactivation:
+        /*
         const recipientIds =
           targetLevel >= 2
             ? this.normalizeUserIds([
@@ -5549,6 +6378,10 @@ export class TasksService implements OnModuleInit {
                 ...assigneeIds,
                 t.created_by_id,
               ]);
+        */
+
+        // Level 1 — Active: For overdue tasks, send notification ONLY to the task assignee
+        const recipientIds = assigneeIds;
 
         if (recipientIds.length === 0) {
           this.logger.warn(
@@ -5605,17 +6438,19 @@ export class TasksService implements OnModuleInit {
           t.last_escalation_level = targetLevel;
           await this.taskRepo.save(t);
 
-          const targetLevelName =
-            targetLevel >= 2
-              ? "Level 2 (Department Head)"
-              : "Level 1 (Reporting Manager)";
+          // [TEMPORARILY DISABLED] Level 2 Escalation label preserved for future reactivation:
+          // const targetLevelName =
+          //   targetLevel >= 2
+          //     ? "Level 2 (Department Head)"
+          //     : "Level 1 (Reporting Manager)";
+          const targetLevelName = "Level 1";
 
           await this.logActivity(t, null as any, "overdue_escalated", {
             escalation_level: targetLevel,
             overdue_days: overdueDays,
             level_name: targetLevelName,
             notified_emails: emails,
-            notes: `Task overdue by ${overdueDays} day(s). Escalated to ${targetLevelName}. Daily notification sent; duplicate same-day notifications suppressed.`,
+            notes: `Task overdue by ${overdueDays} day(s). Level 1 overdue escalation sent to assignee. Daily notification sent; duplicate same-day notifications suppressed.`,
           });
 
           await this.sendTaskAppNotification({
@@ -5645,6 +6480,18 @@ export class TasksService implements OnModuleInit {
       const task = await this.findOne(id, currentUser);
       const perms = await this.getTaskPermissionsForUser(currentUser);
       this.assertTaskMutationAllowed(task, currentUser, "delete", perms);
+
+      // Decision #6: Prevent deletion of a parent task that contains subtasks.
+      // Restrictive deletion policy: require subtasks to be deleted or reassigned first.
+      const subtaskCount = await this.taskSubtaskRepo.count({
+        where: { task_id: task.id },
+      });
+      if (subtaskCount > 0) {
+        throw new BadRequestException(
+          `Cannot delete task because it contains ${subtaskCount} subtask(s). Please delete or reassign subtasks first.`,
+        );
+      }
+
       await this.deleteDueRemindersForTask(task.id);
       await this.taskRepo.delete(task.id);
       return { deleted: true };
@@ -6290,6 +7137,763 @@ export class TasksService implements OnModuleInit {
     } catch (e) {
       throw e;
     }
+  }
+
+  // ==========================================
+  // SUBTASK MANAGEMENT METHODS & PERMISSIONS
+  // ==========================================
+
+  private isSubtaskUserAdmin(user: User): boolean {
+    const role = String(user?.role || "").toLowerCase();
+    return (
+      role === UserRole.SUPER_ADMIN.toLowerCase() ||
+      role === UserRole.ADMIN.toLowerCase() ||
+      role === "super_admin" ||
+      role === "admin"
+    );
+  }
+
+  private isSubtaskTaskCreator(task: Task, user: User): boolean {
+    const userId = Number(user?.id);
+    return (
+      Number(task?.created_by_id) === userId ||
+      Number(task?.created_by?.id) === userId
+    );
+  }
+
+  private isSubtaskTaskAssignee(task: Task, user: User): boolean {
+    const userId = Number(user?.id);
+    const assignedIds = Array.isArray(task?.assigned_user_ids)
+      ? task.assigned_user_ids.map(Number)
+      : [];
+    if (assignedIds.includes(userId)) return true;
+
+    if (Array.isArray(task?.assigned_users_meta)) {
+      return task.assigned_users_meta.some(
+        (m: any) => Number(m.user_id) === userId,
+      );
+    }
+    return false;
+  }
+
+  private isSubtaskAssignee(subtask: TaskSubtask, user: User, task?: Task): boolean {
+    const userId = Number(user?.id);
+    const assignedIds = Array.isArray(subtask?.assigned_user_ids)
+      ? subtask.assigned_user_ids.map(Number)
+      : [];
+    if (assignedIds.includes(userId)) return true;
+
+    if (Array.isArray(subtask?.assigned_users_meta)) {
+      if (
+        subtask.assigned_users_meta.some(
+          (m: any) => Number(m.user_id) === userId,
+        )
+      ) {
+        return true;
+      }
+    }
+
+    // If subtask has no specific assignees assigned to it, fall back to task assignee
+    const hasSpecificAssignees =
+      assignedIds.length > 0 ||
+      (Array.isArray(subtask?.assigned_users_meta) &&
+        subtask.assigned_users_meta.length > 0);
+
+    if (!hasSpecificAssignees && task) {
+      return this.isSubtaskTaskAssignee(task, user);
+    }
+
+    return false;
+  }
+
+  private getSubtaskWorkflowTask(task: Task, subtask: TaskSubtask): Task {
+    const hasSpecificAssignees =
+      (Array.isArray(subtask.assigned_user_ids) &&
+        subtask.assigned_user_ids.length > 0) ||
+      (Array.isArray(subtask.assigned_users_meta) &&
+        subtask.assigned_users_meta.length > 0);
+
+    return {
+      ...task,
+      id: subtask.id,
+      status: subtask.status,
+      created_by_id: task.created_by_id ?? task.created_by?.id,
+      assigned_user_ids: hasSpecificAssignees
+        ? subtask.assigned_user_ids
+        : task.assigned_user_ids,
+      assigned_users_meta: hasSpecificAssignees
+        ? subtask.assigned_users_meta
+        : task.assigned_users_meta,
+      mov_items: subtask.mov_items || [],
+      mov_assignments: [],
+      subtasks_total_count: 0,
+      subtasks_completed_count: 0,
+    } as Task;
+  }
+
+  private validateSubtaskMovProgressAccess(
+    subtask: TaskSubtask,
+    task: Task,
+    notes: string | undefined,
+    currentUser: User,
+  ): void {
+    if (!this.isSubtaskAssignee(subtask, currentUser, task)) {
+      throw new ForbiddenException(
+        "Only users assigned to this subtask can update its MOV progress.",
+      );
+    }
+
+    const incomingIndicesMatch = notes?.match(/\[indices:([^\]]*)\]/);
+    if (!incomingIndicesMatch) return;
+
+    const movCount = Array.isArray(subtask.mov_items)
+      ? subtask.mov_items.length
+      : 0;
+    const incomingIndices = incomingIndicesMatch[1]
+      .split(",")
+      .filter(Boolean)
+      .map(Number);
+    if (
+      incomingIndices.some(
+        (index) =>
+          !Number.isInteger(index) || index < 0 || index >= movCount,
+      )
+    ) {
+      throw new BadRequestException(
+        "MOV progress contains an item that does not exist on this subtask.",
+      );
+    }
+
+    const parseOwnership = (value: string | null | undefined) => {
+      const match = value?.match(/\[ownership:([^\]]+)\]/);
+      if (!match) return {};
+      return Object.fromEntries(
+        match[1]
+          .split(",")
+          .map((pair) => pair.split("="))
+          .filter(
+            ([index, userId]) =>
+              Number.isInteger(Number(index)) &&
+              Number.isInteger(Number(userId)),
+          )
+          .map(([index, userId]) => [Number(index), Number(userId)]),
+      ) as Record<number, number>;
+    };
+    const existingOwnership = parseOwnership(subtask.last_progress_notes);
+    const incomingOwnership = parseOwnership(notes);
+    const currentUserId = Number(currentUser.id);
+
+    Object.entries(incomingOwnership).forEach(([index, userId]) => {
+      const previousOwner = existingOwnership[Number(index)];
+      if (
+        Number(userId) !== currentUserId &&
+        Number(userId) !== Number(previousOwner)
+      ) {
+        throw new ForbiddenException(
+          "You cannot assign MOV progress to another user.",
+        );
+      }
+      if (
+        previousOwner &&
+        Number(previousOwner) !== currentUserId &&
+        Number(userId) !== Number(previousOwner)
+      ) {
+        throw new ForbiddenException(
+          "You cannot change MOV progress owned by another assignee.",
+        );
+      }
+    });
+
+    incomingIndices.forEach((index) => {
+      const previousOwner = existingOwnership[index];
+      if (previousOwner && Number(previousOwner) !== currentUserId) {
+        if (
+          incomingOwnership[index] !== undefined &&
+          Number(incomingOwnership[index]) !== Number(previousOwner)
+        ) {
+          throw new ForbiddenException(
+            "You cannot change MOV progress owned by another assignee.",
+          );
+        }
+      }
+    });
+  }
+
+  async createSubtask(
+    taskId: number,
+    dto: CreateSubtaskDto,
+    currentUser: User,
+  ): Promise<TaskSubtask> {
+    const task = await this.findOne(taskId, currentUser);
+
+    const isAdmin = this.isSubtaskUserAdmin(currentUser);
+    const isCreator = this.isSubtaskTaskCreator(task, currentUser);
+    const permissions = await this.getTaskPermissionsForUser(currentUser);
+    const canCreate =
+      permissions.canCreate || (isCreator && permissions.canUpdate);
+
+    if (!isAdmin && !canCreate) {
+      throw new ForbiddenException(
+        "You do not have permission to add subtasks to this task.",
+      );
+    }
+
+    let depth = 1;
+    let parentSubtask: TaskSubtask | null = null;
+
+    if (dto.parent_subtask_id) {
+      parentSubtask = await this.taskSubtaskRepo.findOne({
+        where: { id: dto.parent_subtask_id, task_id: taskId },
+      });
+      if (!parentSubtask) {
+        throw new NotFoundException("Parent subtask not found for this task.");
+      }
+      // Decision #2: Maximum nesting depth of 4 levels
+      // (Root Task -> Subtask [L1] -> Nested Subtask [L2] -> Level 4 [L3])
+      if (parentSubtask.depth >= 3) {
+        throw new BadRequestException(
+          "Maximum nesting depth of 4 levels reached (Root Task -> Subtask -> Nested Subtask -> Level 4). Cannot create deeper subtasks.",
+        );
+      }
+      depth = parentSubtask.depth + 1;
+    }
+
+    const isCompleted =
+      dto.status === TaskStatus.COMPLETED || dto.status === TaskStatus.CLOSED;
+
+    const subtask = this.taskSubtaskRepo.create({
+      task_id: taskId,
+      parent_subtask_id: dto.parent_subtask_id || null,
+      depth,
+      title: (dto.title || "").trim(),
+      description: dto.description || null,
+      priority: dto.priority || TaskPriority.MEDIUM,
+      status: dto.status || TaskStatus.OPEN,
+      start_date: dto.start_date ? new Date(dto.start_date) : null,
+      due_date: dto.due_date ? new Date(dto.due_date) : null,
+      assigned_user_ids: Array.isArray(dto.assigned_user_ids) ? dto.assigned_user_ids : [],
+      assigned_users_meta: Array.isArray(dto.assigned_users_meta) ? dto.assigned_users_meta : [],
+      mov_items: Array.isArray(dto.mov_items) ? dto.mov_items : [],
+      created_by_id: Number(currentUser.id),
+      updated_by_id: Number(currentUser.id),
+      progress: isCompleted ? 100 : 0,
+      completed_date: isCompleted ? new Date() : null,
+    });
+
+    const saved = await this.taskSubtaskRepo.save(subtask);
+    await this.recalculateSubtaskCounts(taskId);
+
+    await this.logActivity(task, currentUser, "subtask_created", {
+      subtask_id: saved.id,
+      title: saved.title,
+      depth: saved.depth,
+      parent_subtask_id: saved.parent_subtask_id,
+    });
+
+    return saved;
+  }
+
+  async getSubtasks(
+    taskId: number | string,
+    currentUser: User,
+  ): Promise<{
+    tree: any[];
+    subtasks: TaskSubtask[];
+    total_count: number;
+    completed_count: number;
+  }> {
+    const subtaskId = this.resolveSubtaskId(taskId);
+    if (subtaskId) {
+      const parentSubtask = await this.taskSubtaskRepo.findOne({
+        where: { id: subtaskId },
+      });
+      if (!parentSubtask) throw new NotFoundException("Subtask not found");
+      const allForTask = await this.taskSubtaskRepo.find({
+        where: { task_id: parentSubtask.task_id },
+        relations: ["created_by", "updated_by"],
+        order: { depth: "ASC", id: "ASC" },
+      });
+      const childIds = new Set<number>();
+      const findChildren = (parentId: number) => {
+        for (const st of allForTask) {
+          if (st.parent_subtask_id === parentId) {
+            childIds.add(st.id);
+            findChildren(st.id);
+          }
+        }
+      };
+      findChildren(subtaskId);
+      const subtasks = allForTask.filter((st) => childIds.has(st.id));
+      const total_count = subtasks.length;
+      const completed_count = subtasks.filter(
+        (s) =>
+          s.status === TaskStatus.COMPLETED || s.status === TaskStatus.CLOSED,
+      ).length;
+
+      const subtaskMap = new Map<number, any>();
+      subtasks.forEach((s) => {
+        subtaskMap.set(s.id, { ...s, children: [] });
+      });
+
+      const tree: any[] = [];
+      subtasks.forEach((s) => {
+        const item = subtaskMap.get(s.id);
+        if (item) {
+          if (s.parent_subtask_id && subtaskMap.has(s.parent_subtask_id) && s.parent_subtask_id !== subtaskId) {
+            subtaskMap.get(s.parent_subtask_id).children.push(item);
+          } else {
+            tree.push(item);
+          }
+        }
+      });
+
+      return { tree, subtasks, total_count, completed_count };
+    }
+
+    const task = await this.findOne(taskId, currentUser);
+    if ((task as any).is_subtask) {
+      const rawSubtaskId = (task as any).raw_subtask_id;
+      return this.getSubtasks(`subtask-${rawSubtaskId}`, currentUser);
+    }
+    const numericId = typeof taskId === "number" ? taskId : parseInt(taskId, 10);
+    const subtasks = await this.taskSubtaskRepo.find({
+      where: { task_id: numericId },
+      relations: ["created_by", "updated_by"],
+      order: { depth: "ASC", id: "ASC" },
+    });
+
+    const total_count = subtasks.length;
+    const completed_count = subtasks.filter(
+      (s) => s.status === TaskStatus.COMPLETED || s.status === TaskStatus.CLOSED,
+    ).length;
+
+    // Construct hierarchical tree
+    const subtaskMap = new Map<number, any>();
+    subtasks.forEach((s) => {
+      subtaskMap.set(s.id, { ...s, children: [] });
+    });
+
+    const tree: any[] = [];
+    subtasks.forEach((s) => {
+      const item = subtaskMap.get(s.id);
+      if (item) {
+        if (s.parent_subtask_id && subtaskMap.has(s.parent_subtask_id)) {
+          subtaskMap.get(s.parent_subtask_id).children.push(item);
+        } else {
+          tree.push(item);
+        }
+      }
+    });
+
+    return {
+      tree,
+      subtasks,
+      total_count,
+      completed_count,
+    };
+  }
+
+  async updateSubtask(
+    taskId: number,
+    subtaskId: number,
+    dto: UpdateSubtaskDto,
+    currentUser: User,
+  ): Promise<TaskSubtask> {
+    const task = await this.findOne(taskId, currentUser);
+    const subtask = await this.taskSubtaskRepo.findOne({
+      where: { id: subtaskId, task_id: taskId },
+    });
+    if (!subtask) {
+      throw new NotFoundException(`Subtask with ID ${subtaskId} not found for this task.`);
+    }
+
+    const isAdmin = this.isSubtaskUserAdmin(currentUser);
+    const isCreator = this.isSubtaskTaskCreator(task, currentUser);
+    const isSubtaskAssignee = this.isSubtaskAssignee(subtask, currentUser, task);
+    const isParentAssignee = this.isSubtaskTaskAssignee(task, currentUser);
+    const permissions = await this.getTaskPermissionsForUser(currentUser);
+    const canManage =
+      isAdmin ||
+      (permissions.canUpdate &&
+        ((!isSubtaskAssignee && !isParentAssignee) || isCreator));
+    const isAssignmentChange =
+      dto.assigned_user_ids !== undefined ||
+      dto.assigned_users_meta !== undefined;
+    const canAssign =
+      permissions.canAssign ||
+      (permissions.canUpdate &&
+        ((!isSubtaskAssignee && !isParentAssignee) || isCreator));
+    const canAssignOnly =
+      isAssignmentChange &&
+      canAssign &&
+      Object.keys(dto).every((key) =>
+        ["assigned_user_ids", "assigned_users_meta"].includes(key),
+      );
+    const isStatusTransitionOnly =
+      dto.status !== undefined &&
+      dto.status !== subtask.status &&
+      Object.keys(dto).every((key) =>
+        ["status", "reason", "notes", "force_complete", "admin_override"].includes(
+          key,
+        ),
+      );
+
+    if (
+      !canManage &&
+      !isSubtaskAssignee &&
+      !canAssignOnly &&
+      !isStatusTransitionOnly
+    ) {
+      throw new ForbiddenException(
+        "You do not have permission to update this subtask.",
+      );
+    }
+
+    if (
+      isAssignmentChange &&
+      !isAdmin &&
+      !canAssign
+    ) {
+      throw new ForbiddenException(
+        "You do not have permission to reassign this subtask.",
+      );
+    }
+    if (
+      isAssignmentChange &&
+      [TaskStatus.COMPLETED, TaskStatus.CLOSED, TaskStatus.CANCELLED].includes(
+        subtask.status,
+      )
+    ) {
+      throw new ForbiddenException(
+        "Completed, closed, or cancelled subtasks cannot be reassigned.",
+      );
+    }
+
+    const managerOnlyFields: Array<keyof UpdateSubtaskDto> = [
+      "title",
+      "description",
+      "parent_subtask_id",
+      "priority",
+      "start_date",
+      "due_date",
+      "completed_date",
+      "mov_items",
+    ];
+    if (
+      !canManage &&
+      managerOnlyFields.some((field) => dto[field] !== undefined)
+    ) {
+      throw new ForbiddenException(
+        "Subtask assignees can update work progress and status, but cannot edit subtask details or MOV definitions.",
+      );
+    }
+
+    if (dto.admin_override && !isAdmin) {
+      throw new ForbiddenException(
+        "Administrative status overrides can only be performed by administrators.",
+      );
+    }
+    if (dto.force_complete && !isAdmin) {
+      throw new ForbiddenException(
+        "Only administrators can force-complete a subtask.",
+      );
+    }
+
+    if (
+      (subtask.status === TaskStatus.COMPLETED || subtask.status === TaskStatus.CLOSED) &&
+      !canManage
+    ) {
+      if (dto.status !== undefined && dto.status !== subtask.status) {
+        throw new ForbiddenException(
+          "Only the task creator or administrator can reopen or close a completed subtask.",
+        );
+      }
+      if (
+        dto.progress !== undefined ||
+        dto.last_progress_notes !== undefined ||
+        dto.mov_items !== undefined
+      ) {
+        throw new ForbiddenException(
+          "Actions on completed or closed subtasks are locked for assignees.",
+        );
+      }
+    }
+
+    if (dto.last_progress_notes !== undefined) {
+      if (
+        isSubtaskAssignee &&
+        Array.isArray(subtask.mov_items) &&
+        subtask.mov_items.length > 0 &&
+        !dto.last_progress_notes.match(/\[indices:[^\]]*\]/)
+      ) {
+        throw new BadRequestException(
+          "MOV progress data must be included when updating subtask work notes.",
+        );
+      }
+      if (
+        isSubtaskAssignee ||
+        /\[indices:[^\]]*\]/.test(dto.last_progress_notes)
+      ) {
+        this.validateSubtaskMovProgressAccess(
+          subtask,
+          task,
+          dto.last_progress_notes,
+          currentUser,
+        );
+      }
+    }
+
+    // Handle moving between parents / reparenting
+    if (
+      dto.parent_subtask_id !== undefined &&
+      dto.parent_subtask_id !== subtask.parent_subtask_id
+    ) {
+      if (dto.parent_subtask_id === subtaskId) {
+        throw new BadRequestException("A subtask cannot be its own parent.");
+      }
+      if (dto.parent_subtask_id === null || Number(dto.parent_subtask_id) === 0) {
+        // Move to root subtask (depth 1)
+        subtask.parent_subtask_id = null;
+        subtask.depth = 1;
+        await this.adjustDescendantDepths(subtaskId, 1);
+      } else {
+        const newParent = await this.taskSubtaskRepo.findOne({
+          where: { id: dto.parent_subtask_id, task_id: taskId },
+        });
+        if (!newParent) {
+          throw new NotFoundException("Target parent subtask not found.");
+        }
+        const isDescendant = await this.isDescendantOf(dto.parent_subtask_id, subtaskId);
+        if (isDescendant) {
+          throw new BadRequestException("Cannot move a subtask under one of its own descendants.");
+        }
+        const maxSubtreeDepthOffset = await this.getMaxSubtreeDepthOffset(subtaskId, taskId);
+        const newDepth = newParent.depth + 1;
+        if (newDepth + maxSubtreeDepthOffset > 3) {
+          throw new BadRequestException(
+            "Moving this subtask would exceed the maximum nesting depth of 4 levels.",
+          );
+        }
+        subtask.parent_subtask_id = dto.parent_subtask_id;
+        subtask.depth = newDepth;
+        await this.adjustDescendantDepths(subtaskId, newDepth);
+      }
+    }
+
+    const previousMovItems = subtask.mov_items || [];
+    if (dto.title !== undefined) subtask.title = dto.title.trim();
+    if (dto.description !== undefined) subtask.description = dto.description;
+    if (dto.priority !== undefined) subtask.priority = dto.priority;
+    if (dto.start_date !== undefined)
+      subtask.start_date = dto.start_date ? new Date(dto.start_date) : null;
+    if (dto.due_date !== undefined)
+      subtask.due_date = dto.due_date ? new Date(dto.due_date) : null;
+    if (dto.completed_date !== undefined)
+      subtask.completed_date = dto.completed_date ? new Date(dto.completed_date) : null;
+    if (dto.assigned_user_ids !== undefined)
+      subtask.assigned_user_ids = dto.assigned_user_ids;
+    if (dto.assigned_users_meta !== undefined)
+      subtask.assigned_users_meta = dto.assigned_users_meta;
+    if (dto.mov_items !== undefined) {
+      subtask.mov_items = dto.mov_items;
+      if (JSON.stringify(previousMovItems) !== JSON.stringify(dto.mov_items)) {
+        subtask.last_progress_notes = (subtask.last_progress_notes || "")
+          .replace(/\s*\[indices:[^\]]*\](?:\[ownership:[^\]]*\])?/, "")
+          .trim();
+        subtask.progress = 0;
+      }
+    }
+    if (dto.progress !== undefined) subtask.progress = dto.progress;
+    if (dto.last_progress_notes !== undefined) {
+      const mergedNotes = this.mergeMovProgressNotes(
+        subtask.last_progress_notes,
+        dto.last_progress_notes,
+        currentUser,
+      );
+      subtask.last_progress_notes = mergedNotes;
+      const indicesMatch = mergedNotes?.match(/\[indices:([^\]]*)\]/);
+      if (indicesMatch && Array.isArray(subtask.mov_items) && subtask.mov_items.length > 0) {
+        const checkedCount = indicesMatch[1].split(",").filter(Boolean).length;
+        subtask.progress = Math.round(
+          (checkedCount / subtask.mov_items.length) * 100,
+        );
+      }
+    }
+
+    if (dto.status !== undefined && dto.status !== subtask.status) {
+      const workflowTask = this.getSubtaskWorkflowTask(task, subtask);
+      const requestedStatus = dto.status;
+      this.validateStatusTransition(
+        workflowTask,
+        requestedStatus,
+        currentUser,
+        dto,
+      );
+      const nextStatus =
+        requestedStatus === TaskStatus.REJECTED
+          ? TaskStatus.IN_PROGRESS
+          : requestedStatus;
+      if (nextStatus !== requestedStatus) {
+        this.validateStatusTransition(
+          workflowTask,
+          nextStatus,
+          currentUser,
+          dto,
+        );
+      }
+
+      if (nextStatus === TaskStatus.COMPLETED || nextStatus === TaskStatus.CLOSED) {
+        // Block completing an intermediate parent subtask if nested subtasks are incomplete
+        const incompleteNestedCount = await this.taskSubtaskRepo.count({
+          where: {
+            parent_subtask_id: subtaskId,
+            status: Not(In([TaskStatus.COMPLETED, TaskStatus.CLOSED])),
+          },
+        });
+        const isOverride = dto.admin_override || (isAdmin && dto.force_complete);
+        if (incompleteNestedCount > 0 && !isOverride) {
+          throw new BadRequestException(
+            `Cannot ${nextStatus === TaskStatus.CLOSED ? "close" : "complete"} subtask because ${incompleteNestedCount} nested subtask(s) are incomplete.`,
+          );
+        }
+        subtask.completed_date = new Date();
+        subtask.progress = 100;
+      } else if (
+        subtask.status === TaskStatus.COMPLETED ||
+        subtask.status === TaskStatus.CLOSED
+      ) {
+        subtask.completed_date = null;
+      }
+      subtask.status = nextStatus;
+    }
+
+    subtask.updated_by_id = Number(currentUser.id);
+    const saved = await this.taskSubtaskRepo.save(subtask);
+    await this.recalculateSubtaskCounts(taskId);
+
+    await this.logActivity(task, currentUser, "subtask_updated", {
+      subtask_id: saved.id,
+      title: saved.title,
+      status: saved.status,
+      depth: saved.depth,
+      reason: dto.reason || dto.notes,
+    });
+
+    return saved;
+  }
+
+  async transitionSubtaskStatus(
+    taskId: number,
+    subtaskId: number,
+    dto: StatusTransitionDto,
+    currentUser: User,
+  ): Promise<TaskSubtask> {
+    return this.updateSubtask(
+      taskId,
+      subtaskId,
+      {
+        status: dto.status,
+        notes: dto.notes,
+        reason: dto.reason,
+        force_complete: dto.force_complete,
+        admin_override: dto.admin_override,
+      },
+      currentUser,
+    );
+  }
+
+  async deleteSubtask(
+    taskId: number,
+    subtaskId: number,
+    currentUser: User,
+  ): Promise<{ deleted: boolean }> {
+    const task = await this.findOne(taskId, currentUser);
+    const subtask = await this.taskSubtaskRepo.findOne({
+      where: { id: subtaskId, task_id: taskId },
+    });
+    if (!subtask) {
+      throw new NotFoundException(`Subtask with ID ${subtaskId} not found for this task.`);
+    }
+
+    const isAdmin = this.isSubtaskUserAdmin(currentUser);
+    const isCreator = this.isSubtaskTaskCreator(task, currentUser);
+    const isSubtaskAssignee = this.isSubtaskAssignee(subtask, currentUser, task);
+    const isParentAssignee = this.isSubtaskTaskAssignee(task, currentUser);
+    const permissions = await this.getTaskPermissionsForUser(currentUser);
+
+    if (
+      !isAdmin &&
+      (!permissions.canDelete ||
+        ((isSubtaskAssignee || isParentAssignee) && !isCreator))
+    ) {
+      throw new ForbiddenException(
+        "You do not have permission to delete this subtask.",
+      );
+    }
+
+    // Decision #6: Restrictive deletion policy.
+    // Prevent deletion of subtask if it contains nested subtasks.
+    const childrenCount = await this.taskSubtaskRepo.count({
+      where: { parent_subtask_id: subtaskId },
+    });
+    if (childrenCount > 0) {
+      throw new BadRequestException(
+        `Cannot delete subtask because it contains ${childrenCount} nested subtask(s). Please delete or reassign nested subtasks first.`,
+      );
+    }
+
+    await this.taskSubtaskRepo.delete(subtaskId);
+    await this.recalculateSubtaskCounts(taskId);
+
+    await this.logActivity(task, currentUser, "subtask_deleted", {
+      subtask_id: subtaskId,
+      title: subtask.title,
+    });
+
+    return { deleted: true };
+  }
+
+  private async isDescendantOf(targetId: number, ancestorId: number): Promise<boolean> {
+    let current = await this.taskSubtaskRepo.findOne({ where: { id: targetId } });
+    while (current && current.parent_subtask_id) {
+      if (current.parent_subtask_id === ancestorId) return true;
+      current = await this.taskSubtaskRepo.findOne({ where: { id: current.parent_subtask_id } });
+    }
+    return false;
+  }
+
+  private async getMaxSubtreeDepthOffset(rootSubtaskId: number, taskId: number): Promise<number> {
+    const all = await this.taskSubtaskRepo.find({ where: { task_id: taskId } });
+    const findMaxDepth = (id: number, currentOffset: number): number => {
+      const children = all.filter((s) => s.parent_subtask_id === id);
+      if (children.length === 0) return currentOffset;
+      return Math.max(...children.map((c) => findMaxDepth(c.id, currentOffset + 1)));
+    };
+    return findMaxDepth(rootSubtaskId, 0);
+  }
+
+  private async adjustDescendantDepths(parentSubtaskId: number, parentDepth: number): Promise<void> {
+    const children = await this.taskSubtaskRepo.find({ where: { parent_subtask_id: parentSubtaskId } });
+    for (const child of children) {
+      child.depth = parentDepth + 1;
+      await this.taskSubtaskRepo.save(child);
+      await this.adjustDescendantDepths(child.id, child.depth);
+    }
+  }
+
+  private async recalculateSubtaskCounts(taskId: number): Promise<{ total: number; completed: number }> {
+    const total = await this.taskSubtaskRepo.count({ where: { task_id: taskId } });
+    const completed = await this.taskSubtaskRepo.count({
+      where: {
+        task_id: taskId,
+        status: In([TaskStatus.COMPLETED, TaskStatus.CLOSED]),
+      },
+    });
+    await this.taskRepo.update(taskId, {
+      subtasks_total_count: total,
+      subtasks_completed_count: completed,
+    });
+    return { total, completed };
   }
 
   async listForLookup(params?: EntityLookupParams): Promise<LookupOption[]> {
