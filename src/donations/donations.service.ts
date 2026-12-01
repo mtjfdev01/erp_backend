@@ -355,9 +355,17 @@ export class DonationsService {
     _geoScope?: ResolvedGeographicScope | null,
     paramSuffix = "",
     teamFilterActive = false,
+    /** Donor / CSR profile embeds — show every donation for that entity. */
+    profileDonations = false,
   ): void {
     if (!scope) return;
     if (scope.bypass || scope.type === "org" || scope.allowedUserIds == null) {
+      return;
+    }
+
+    // Profile-scoped lists are already limited to one donor / CSR org.
+    // Do not hide offline rows that fail the mixed online/offline ownership split.
+    if (profileDonations && !teamFilterActive) {
       return;
     }
 
@@ -440,21 +448,66 @@ export class DonationsService {
     if (!Number.isFinite(csrDonorId) || csrDonorId <= 0) return;
 
     const orgKey = `csrDonorOrgId${paramSuffix}`;
+    const pocKey = `csrDonorPocScope${paramSuffix}`;
     const legacyKey = `csrDonorLegacyScope${paramSuffix}`;
 
+    // Match hub/dashboard CSR definition: org link, POC link, or legacy POC donor.
     query.andWhere(
       new Brackets((qb) => {
         qb.where(`donation.organization_id = :${orgKey}`, {
           [orgKey]: csrDonorId,
+        })
+          .orWhere(
+            `donation.csr_poc_id IN (
+              SELECT poc.id
+              FROM csr_pocs poc
+              WHERE poc.csr_donor_id = :${pocKey}
+                AND poc.is_archived = false
+            )`,
+            { [pocKey]: csrDonorId },
+          )
+          .orWhere(
+            `donation.donor_id IN (
+              SELECT poc.legacy_donor_id
+              FROM csr_pocs poc
+              WHERE poc.csr_donor_id = :${legacyKey}
+                AND poc.legacy_donor_id IS NOT NULL
+                AND poc.is_archived = false
+            )`,
+            { [legacyKey]: csrDonorId },
+          );
+      }),
+    );
+  }
+
+  /**
+   * Narrow CSR profile list to one POC: csr_poc_id match OR that POC's legacy donor_id.
+   * Filter key `_csr_poc_id` is stripped before applyCommonFilters.
+   */
+  private applyCsrPocScopeFilter(
+    query: SelectQueryBuilder<Donation>,
+    csrPocIdRaw: unknown,
+    paramSuffix = "",
+  ): void {
+    const csrPocId = Number(csrPocIdRaw);
+    if (!Number.isFinite(csrPocId) || csrPocId <= 0) return;
+
+    const pocIdKey = `csrPocIdScope${paramSuffix}`;
+    const legacyKey = `csrPocLegacyDonor${paramSuffix}`;
+
+    query.andWhere(
+      new Brackets((qb) => {
+        qb.where(`donation.csr_poc_id = :${pocIdKey}`, {
+          [pocIdKey]: csrPocId,
         }).orWhere(
-          `donation.donor_id IN (
+          `donation.donor_id = (
             SELECT poc.legacy_donor_id
             FROM csr_pocs poc
-            WHERE poc.csr_donor_id = :${legacyKey}
+            WHERE poc.id = :${legacyKey}
               AND poc.legacy_donor_id IS NOT NULL
               AND poc.is_archived = false
           )`,
-          { [legacyKey]: csrDonorId },
+          { [legacyKey]: csrPocId },
         );
       }),
     );
@@ -467,15 +520,47 @@ export class DonationsService {
   ): void {
     query.andWhere(
       new Brackets((qb) => {
-        qb.where("donation.organization_id IS NOT NULL").orWhere(
-          `donation.donor_id IN (
-            SELECT poc.legacy_donor_id
-            FROM csr_pocs poc
-            WHERE poc.legacy_donor_id IS NOT NULL
-              AND poc.is_archived = false
-          )`,
-        );
+        qb.where("donation.organization_id IS NOT NULL")
+          .orWhere("donation.csr_poc_id IS NOT NULL")
+          .orWhere("donor.donor_type = 'csr'")
+          .orWhere(
+            `donation.donor_id IN (
+              SELECT poc.legacy_donor_id
+              FROM csr_pocs poc
+              WHERE poc.legacy_donor_id IS NOT NULL
+                AND poc.is_archived = false
+            )`,
+          );
       }),
+    );
+  }
+
+  /** Exclude CSR-linked donations (Online Donations list / dashboards). */
+  private applyExcludeCsrDonationsFilter(
+    query: SelectQueryBuilder<Donation>,
+    _paramSuffix = "",
+  ): void {
+    query.andWhere("donation.organization_id IS NULL");
+    query.andWhere("donation.csr_poc_id IS NULL");
+    query.andWhere(
+      `(donor.id IS NULL OR donor.donor_type IS NULL OR donor.donor_type != 'csr')`,
+    );
+    query.andWhere(
+      `(donation.donor_id IS NULL OR donation.donor_id NOT IN (
+        SELECT poc.legacy_donor_id
+        FROM csr_pocs poc
+        WHERE poc.legacy_donor_id IS NOT NULL
+          AND poc.is_archived = false
+      ))`,
+    );
+  }
+
+  /** Exclude in-kind rows (Online channel matches dashboard Online card). */
+  private applyExcludeInKindDonationsFilter(
+    query: SelectQueryBuilder<Donation>,
+  ): void {
+    query.andWhere(
+      `LOWER(COALESCE(donation.donation_method, '')) != 'in_kind'`,
     );
   }
 
@@ -3175,8 +3260,22 @@ export class DonationsService {
       let donor: any;
       let savedDonation: any;
       let recurringRowId = 0;
-      const organizationId = createDonationDto.organization_id ?? null;
+      let organizationId = createDonationDto.organization_id ?? null;
       const csrPocId = createDonationDto.csr_poc_id ?? null;
+
+      // Backfill organization_id from POC when staff only selected a contact
+      if (csrPocId && !organizationId) {
+        const pocOnly = await this.csrPocRepository.findOne({
+          where: { id: csrPocId, is_archived: false },
+        });
+        if (pocOnly?.csr_donor_id) {
+          organizationId = pocOnly.csr_donor_id;
+          createDonationDto.organization_id = organizationId;
+          if (!donorId && pocOnly.legacy_donor_id) {
+            donorId = pocOnly.legacy_donor_id;
+          }
+        }
+      }
 
       if (organizationId && csrPocId) {
         const csrPoc = await this.resolveCsrPocForDonation(
@@ -3710,14 +3809,52 @@ export class DonationsService {
       if ((filters as Record<string, unknown>)._donation_source_not !== undefined) {
         delete (filters as Record<string, unknown>)._donation_source_not;
       }
-      const csrDonorScopeId = (filters as Record<string, unknown>)._csr_donor_id;
+      let csrDonorScopeId = (filters as Record<string, unknown>)._csr_donor_id;
       if ((filters as Record<string, unknown>)._csr_donor_id !== undefined) {
         delete (filters as Record<string, unknown>)._csr_donor_id;
+      }
+      // CSR profile sends organization_id — use CSR scope (org OR poc OR legacy),
+      // not a plain equality that would AND with the wider scope incorrectly.
+      const organizationIdFilter = (filters as Record<string, unknown>)
+        .organization_id;
+      if (
+        organizationIdFilter !== undefined &&
+        organizationIdFilter !== null &&
+        organizationIdFilter !== ""
+      ) {
+        if (csrDonorScopeId == null || csrDonorScopeId === "") {
+          csrDonorScopeId = organizationIdFilter;
+        }
+        delete (filters as Record<string, unknown>).organization_id;
+      }
+      const csrPocScopeId = (filters as Record<string, unknown>)._csr_poc_id;
+      if ((filters as Record<string, unknown>)._csr_poc_id !== undefined) {
+        delete (filters as Record<string, unknown>)._csr_poc_id;
       }
       const csrDonationsOnly = (filters as Record<string, unknown>)._csr_donations_only;
       if ((filters as Record<string, unknown>)._csr_donations_only !== undefined) {
         delete (filters as Record<string, unknown>)._csr_donations_only;
       }
+      const excludeCsrDonations = (filters as Record<string, unknown>)._exclude_csr;
+      if ((filters as Record<string, unknown>)._exclude_csr !== undefined) {
+        delete (filters as Record<string, unknown>)._exclude_csr;
+      }
+      const excludeInKindDonations = (filters as Record<string, unknown>)
+        ._exclude_in_kind;
+      if ((filters as Record<string, unknown>)._exclude_in_kind !== undefined) {
+        delete (filters as Record<string, unknown>)._exclude_in_kind;
+      }
+      const profileDonationsRaw = (filters as Record<string, unknown>)
+        ._profile_donations;
+      if ((filters as Record<string, unknown>)._profile_donations !== undefined) {
+        delete (filters as Record<string, unknown>)._profile_donations;
+      }
+      const profileDonations =
+        profileDonationsRaw === true ||
+        profileDonationsRaw === "true" ||
+        // CSR org / donor profile scope — skip geo + ownership channel split
+        (csrDonorScopeId != null && csrDonorScopeId !== "") ||
+        (filters.donor_id != null && filters.donor_id !== "");
       const donationListMode = this.resolveDonationListMode(
         filters,
         donationSourceNot as string | null | undefined,
@@ -3819,8 +3956,14 @@ export class DonationsService {
         donationSourceNot as string | null | undefined,
       );
       this.applyCsrDonorScopeFilter(query, csrDonorScopeId);
+      this.applyCsrPocScopeFilter(query, csrPocScopeId);
       if (csrDonationsOnly === true || csrDonationsOnly === "true") {
         this.applyCsrDonationsOnlyFilter(query);
+      } else if (excludeCsrDonations === true || excludeCsrDonations === "true") {
+        this.applyExcludeCsrDonationsFilter(query);
+      }
+      if (excludeInKindDonations === true || excludeInKindDonations === "true") {
+        this.applyExcludeInKindDonationsFilter(query);
       }
       // 1) Main entity search/equality/date/range
       applyCommonFilters(query, filters, entitySearchFields, "donation");
@@ -3923,7 +4066,9 @@ export class DonationsService {
         applyMultiselectFilters(query, msFiltersRest, "donation");
       }
 
-      if (geoScope) {
+      // Profile embeds (donor / CSR) are already entity-scoped; geo would hide
+      // CSR fund_raising rows that stats cards still count (no donor geo match).
+      if (geoScope && !profileDonations) {
         this.geographicScopeService.applyToQuery(
           query,
           "donations",
@@ -3939,6 +4084,7 @@ export class DonationsService {
         geoScope,
         "",
         teamFilterActive,
+        profileDonations,
       );
 
       const allowedSortFields = new Set([
@@ -4000,8 +4146,14 @@ export class DonationsService {
         "Sum",
       );
       this.applyCsrDonorScopeFilter(sumQuery, csrDonorScopeId, "Sum");
+      this.applyCsrPocScopeFilter(sumQuery, csrPocScopeId, "Sum");
       if (csrDonationsOnly === true || csrDonationsOnly === "true") {
         this.applyCsrDonationsOnlyFilter(sumQuery, "Sum");
+      } else if (excludeCsrDonations === true || excludeCsrDonations === "true") {
+        this.applyExcludeCsrDonationsFilter(sumQuery, "Sum");
+      }
+      if (excludeInKindDonations === true || excludeInKindDonations === "true") {
+        this.applyExcludeInKindDonationsFilter(sumQuery);
       }
       applyCommonFilters(sumQuery, filters, entitySearchFields, "donation");
       applyHybridFilters(sumQuery, hybridFilters, "donation");
@@ -4082,7 +4234,7 @@ export class DonationsService {
           { ptidSum: progressTemplateId },
         );
       }
-      if (geoScope) {
+      if (geoScope && !profileDonations) {
         this.geographicScopeService.applyToQuery(
           sumQuery,
           "donations",
@@ -4097,12 +4249,26 @@ export class DonationsService {
         geoScope,
         "Sum",
         teamFilterActive,
+        profileDonations,
       );
-      // this.logFinalQuery("sum", sumQuery);
+      this.logger.log(
+        `[COMPARE][donations/search SUM]\nSQL:\n${sumQuery.getQuery()}\nPARAMS: ${JSON.stringify(sumQuery.getParameters())}\nfilters: ${JSON.stringify({
+          donation_source: (filters as any)?.donation_source,
+          status: (filters as any)?.status,
+          date: (filters as any)?.date,
+          start_date: (filters as any)?.start_date,
+          end_date: (filters as any)?.end_date,
+          excludeCsrDonations,
+          excludeInKindDonations,
+          donationSourceNot,
+        })}`,
+      );
       const sumResult = await sumQuery.getRawOne();
       const totalDonationAmount = Number(sumResult.totalDonationAmount) || 0;
 
-      console.log("totalDonationAmount", totalDonationAmount);
+      this.logger.log(
+        `[COMPARE][donations/search SUM] totalDonationAmount=${totalDonationAmount}`,
+      );
 
       return {
         data,

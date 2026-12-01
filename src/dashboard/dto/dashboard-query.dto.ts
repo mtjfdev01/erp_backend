@@ -109,3 +109,21 @@ export class DashboardFundraisingOverviewQueryDto {
   })
   recurring_only?: boolean;
 }
+
+export class DashboardFundraisingCardDetailsQueryDto extends DashboardFundraisingOverviewQueryDto {
+  @IsString()
+  card: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number = 1;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  pageSize?: number = 25;
+}

@@ -878,6 +878,9 @@ export class DonorService {
         is_archived: false,
       });
 
+      // Soft-merged duplicates stay out of normal donor lists
+      queryBuilder.andWhere("donor.merged_into_donor_id IS NULL");
+
       // Apply is_active filter
       if (is_active !== undefined) {
         queryBuilder.andWhere("donor.is_active = :is_active", { is_active });
@@ -1480,11 +1483,12 @@ export class DonorService {
   async findOne(id: number): Promise<Donor & { donation_stats: DonorDonationStats }> {
     try {
       const donor = await this.donorRepository.findOne({
-        where: { id, is_archived: false },
+        where: { id },
         relations: ["created_by", "updated_by", "assigned_to", "referred_by"],
       });
 
-      if (!donor) {
+      // Soft-merged duplicates stay viewable for banner / audit even if flagged inactive
+      if (!donor || (donor.is_archived && !donor.merged_into_donor_id)) {
         throw new NotFoundException(`Donor with ID ${id} not found`);
       }
 
