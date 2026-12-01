@@ -3,6 +3,7 @@ import {
   Get,
   Query,
   HttpStatus,
+  Logger,
   Res,
   UseGuards,
 } from "@nestjs/common";
@@ -11,16 +12,22 @@ import { DashboardAggregateService } from "./dashboard-aggregate.service";
 import { ConditionalJwtGuard } from "../auth/guards/conditional-jwt.guard";
 import { PermissionsGuard } from "../permissions/guards/permissions.guard";
 import { RequiredPermissions } from "../permissions";
-import { DashboardFundraisingOverviewQueryDto } from "./dto/dashboard-query.dto";
+import {
+  DashboardFundraisingCardDetailsQueryDto,
+  DashboardFundraisingOverviewQueryDto,
+} from "./dto/dashboard-query.dto";
 
 @Controller("dashboard")
 @UseGuards(ConditionalJwtGuard, PermissionsGuard)
 export class DashboardController {
+  private readonly logger = new Logger(DashboardController.name);
+
   constructor(private readonly aggregateService: DashboardAggregateService) {}
 
   /**
-   * GET /dashboard/fundraising-overview?months=12 | ?year=2024
-   * Returns cards (totals by category), cumulative series, and raised-per-month for charts.
+   * GET /dashboard/fundraising-overview?months=24 | ?year=2024
+   * Returns cards (totals by category), period, cumulative series, and raised-per-month for charts.
+   * Default window is 24 months (active year + previous year) when months/year/dates omitted.
    */
   @Get("fundraising-overview")
   @RequiredPermissions([
@@ -51,9 +58,58 @@ export class DashboardController {
         data,
       });
     } catch (error: any) {
+      this.logger.error(
+        `fundraising-overview failed query=${JSON.stringify(query)}: ${error?.message || error}`,
+        error?.stack,
+      );
       return res.status(HttpStatus.BAD_REQUEST).json({
         success: false,
         message: error.message,
+        data: null,
+      });
+    }
+  }
+
+  /**
+   * GET /dashboard/fundraising-overview/details?card=online_donations_amount&...
+   * Paginated drill-down rows for a fundraising overview KPI card.
+   */
+  @Get("fundraising-overview/details")
+  @RequiredPermissions([
+    "dms.dashboard.view",
+    "fund_raising.dashboard.view",
+    "super_admin",
+    "fund_raising_manager",
+  ])
+  async getFundraisingOverviewCardDetails(
+    @Query() query: DashboardFundraisingCardDetailsQueryDto,
+    @Res() res: Response,
+  ) {
+    try {
+      const data = await this.aggregateService.getFundraisingCardDetails({
+        card: query.card,
+        year: query.year,
+        months: query.months,
+        date: query.date,
+        start_date: query.start_date,
+        end_date: query.end_date,
+        page: query.page,
+        pageSize: query.pageSize,
+        recurring_only: query.recurring_only,
+      });
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        message: "Fundraising card details retrieved",
+        data,
+      });
+    } catch (error: any) {
+      this.logger.error(
+        `fundraising-overview/details failed query=${JSON.stringify(query)}: ${error?.message || error}`,
+        error?.stack,
+      );
+      return res.status(HttpStatus.BAD_REQUEST).json({
+        success: false,
+        message: error.message || "Failed to load card details",
         data: null,
       });
     }
@@ -92,6 +148,10 @@ export class DashboardController {
         data,
       });
     } catch (error: any) {
+      this.logger.error(
+        `recurring-performance failed query=${JSON.stringify(query)}: ${error?.message || error}`,
+        error?.stack,
+      );
       return res.status(HttpStatus.BAD_REQUEST).json({
         success: false,
         message: error.message,

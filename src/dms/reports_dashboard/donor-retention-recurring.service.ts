@@ -11,6 +11,13 @@ export interface DonorRetentionRecurringQuery {
   period?: string;
 }
 
+export interface DonorRetentionCardDetailsQuery {
+  period?: string;
+  card: string;
+  page?: number | string;
+  pageSize?: number | string;
+}
+
 const COMPLETED_DON = `('completed', 'success', 'paid', 'verified')`;
 const COMPLETED_INST = `('completed', 'paid', 'success')`;
 
@@ -312,13 +319,19 @@ export class DonorRetentionRecurringService {
       lapsed_ly AS (
         SELECT
           COUNT(*)::int AS cnt,
-          COALESCE(SUM(g.amt), 0) AS total
-        FROM donors_prev_12 p
-        LEFT JOIN donors_last_12 l ON l.donor_id = p.donor_id
-        LEFT JOIN donor_gifts g
-          ON g.donor_id = p.donor_id
-          AND g.gift_date >= $2::date AND g.gift_date < $1::date
-        WHERE l.donor_id IS NULL
+          COALESCE(SUM(ly_amt), 0) AS total
+        FROM (
+          SELECT
+            p.donor_id,
+            COALESCE(SUM(g.amt), 0) AS ly_amt
+          FROM donors_prev_12 p
+          LEFT JOIN donors_last_12 l ON l.donor_id = p.donor_id
+          LEFT JOIN donor_gifts g
+            ON g.donor_id = p.donor_id
+            AND g.gift_date >= $2::date AND g.gift_date < $1::date
+          WHERE l.donor_id IS NULL
+          GROUP BY p.donor_id
+        ) lapsed_donors
       ),
       first_gift AS (
         SELECT donor_id, MIN(gift_date) AS first_date
@@ -848,5 +861,742 @@ export class DonorRetentionRecurringService {
           "Retention from completed donations; plan health from recurring_donations ledger.",
       },
     };
+  }
+
+  /**
+   * Drill-down list for a KPI / RFM / plan card. Same definitions as getOverview.
+   */
+  async getCardDetails(query: DonorRetentionCardDetailsQuery) {
+    const card = String(query.card || "").trim();
+    if (!card) {
+      throw new Error("card is required");
+    }
+
+    const page = Math.max(1, Number(query.page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 25));
+    const offset = (page - 1) * pageSize;
+
+    const bounds = monthBounds(query.period);
+    const now = new Date();
+    const thisMonthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const yearAgo = new Date(now);
+    yearAgo.setFullYear(yearAgo.getFullYear() - 1);
+    const yearAgoStr = yearAgo.toISOString().slice(0, 10);
+    const twoYearsAgo = new Date(now);
+    twoYearsAgo.setFullYear(twoYearsAgo.getFullYear() - 2);
+    const twoYearsAgoStr = twoYearsAgo.toISOString().slice(0, 10);
+
+    const donorNameExpr = `
+      COALESCE(
+        NULLIF(TRIM(d.name), ''),
+        NULLIF(TRIM(CONCAT(COALESCE(d.first_name, ''), ' ', COALESCE(d.last_name, ''))), ''),
+        NULLIF(TRIM(d.email), ''),
+        CASE WHEN d.id IS NOT NULL THEN 'Donor #' || d.id::text ELSE NULL END,
+        'Unknown donor'
+      )
+    `;
+
+    const donorGiftCte = `
+      donor_gifts AS (
+        SELECT
+          donor_id,
+          DATE(date) AS gift_date,
+          COALESCE(paid_amount, amount, 0)::numeric AS amt
+        FROM donations
+        WHERE COALESCE(is_archived, false) = false
+          AND donor_id IS NOT NULL
+          AND LOWER(COALESCE(status, '')) IN ${COMPLETED_DON}
+          AND date IS NOT NULL
+      )
+    `;
+
+    const paginate = async (
+      title: string,
+      subtitle: string,
+      entity: "donor" | "plan",
+      columns: Array<{ key: string; label: string }>,
+      countSql: string,
+      countParams: any[],
+      rowsSql: string,
+      rowsParams: any[],
+      summaryMeta?: { amountLabel?: string },
+    ) => {
+      const countRows = await this.q(countSql, countParams);
+      const totalItems = toNumber(countRows[0]?.cnt ?? countRows[0]?.count);
+      const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+      const rows = await this.q(rowsSql, [...rowsParams, pageSize, offset]);
+
+      const summary: Record<string, unknown> = {
+        total_count: totalItems,
+        total_count_formatted: formatCount(totalItems),
+      };
+      if (countRows[0]?.total_amount != null) {
+        const amount = toNumber(countRows[0].total_amount);
+        summary.total_amount = amount;
+        summary.total_amount_formatted = formatPkrCompact(amount);
+        summary.total_amount_label =
+          summaryMeta?.amountLabel || "Total collection";
+      }
+
+      return {
+        card,
+        title,
+        subtitle,
+        entity,
+        columns,
+        summary,
+        rows: rows.map((row) => {
+          const out: Record<string, unknown> = { ...row };
+          if (entity === "donor" && row.donor_id != null) {
+            out.link = `/dms/donors/view/${row.donor_id}`;
+          }
+          if (entity === "plan" && row.plan_id != null) {
+            out.link = `/dms/recurring-donations/view/${row.plan_id}`;
+          }
+          if (row.lifetime_amount != null) {
+            out.lifetime_amount = formatPkrCompact(toNumber(row.lifetime_amount));
+          }
+          if (row.ly_amount != null) {
+            out.ly_amount = formatPkrCompact(toNumber(row.ly_amount));
+          }
+          if (row.plan_amount != null) {
+            out.plan_amount = formatPkrCompact(toNumber(row.plan_amount));
+          }
+          if (row.paid_total != null) {
+            out.paid_total = formatPkrCompact(toNumber(row.paid_total));
+          }
+          return out;
+        }),
+        pagination: {
+          page,
+          pageSize,
+          totalItems,
+          totalPages,
+        },
+      };
+    };
+
+    const donorColumns = [
+      { key: "donor_name", label: "Donor" },
+      { key: "email", label: "Email" },
+      { key: "phone", label: "Phone" },
+      { key: "last_gift", label: "Last gift" },
+      { key: "lifetime_amount", label: "Lifetime value" },
+    ];
+
+    const planColumns = [
+      { key: "donor_name", label: "Donor" },
+      { key: "email", label: "Email" },
+      { key: "phone", label: "Phone" },
+      { key: "plan_amount", label: "Plan amount" },
+      { key: "status", label: "Status" },
+      { key: "created_at", label: "Signed up" },
+    ];
+
+    // ── Retention KPI cards ───────────────────────────────────────────
+    if (card === "retention_12m") {
+      return paginate(
+        "12-month retention · donors",
+        "Gave in the prior 12 months and again in the last 12 months",
+        "donor",
+        donorColumns,
+        `
+        WITH ${donorGiftCte},
+        donors_last_12 AS (
+          SELECT DISTINCT donor_id FROM donor_gifts
+          WHERE gift_date >= $1::date AND gift_date <= CURRENT_DATE
+        ),
+        donors_prev_12 AS (
+          SELECT DISTINCT donor_id FROM donor_gifts
+          WHERE gift_date >= $2::date AND gift_date < $1::date
+        )
+        SELECT COUNT(*)::int AS cnt
+        FROM donors_prev_12 p
+        INNER JOIN donors_last_12 l ON l.donor_id = p.donor_id
+        `,
+        [yearAgoStr, twoYearsAgoStr],
+        `
+        WITH ${donorGiftCte},
+        donors_last_12 AS (
+          SELECT DISTINCT donor_id FROM donor_gifts
+          WHERE gift_date >= $1::date AND gift_date <= CURRENT_DATE
+        ),
+        donors_prev_12 AS (
+          SELECT DISTINCT donor_id FROM donor_gifts
+          WHERE gift_date >= $2::date AND gift_date < $1::date
+        ),
+        retained AS (
+          SELECT p.donor_id
+          FROM donors_prev_12 p
+          INNER JOIN donors_last_12 l ON l.donor_id = p.donor_id
+        )
+        SELECT
+          r.donor_id,
+          ${donorNameExpr} AS donor_name,
+          d.email,
+          d.phone,
+          TO_CHAR((SELECT MAX(gift_date) FROM donor_gifts g WHERE g.donor_id = r.donor_id), 'YYYY-MM-DD') AS last_gift,
+          (SELECT COALESCE(SUM(amt), 0) FROM donor_gifts g WHERE g.donor_id = r.donor_id) AS lifetime_amount
+        FROM retained r
+        LEFT JOIN donors d ON d.id = r.donor_id
+        ORDER BY lifetime_amount DESC NULLS LAST, r.donor_id
+        LIMIT $3 OFFSET $4
+        `,
+        [yearAgoStr, twoYearsAgoStr],
+      );
+    }
+
+    if (card === "lapsed_ly") {
+      return paginate(
+        "Gave last year, not this year",
+        "Donors in the prior 12-month pool with no gift in the last 12 months",
+        "donor",
+        [
+          ...donorColumns.slice(0, 4),
+          { key: "ly_amount", label: "Last-year amount" },
+        ],
+        `
+        WITH ${donorGiftCte},
+        donors_last_12 AS (
+          SELECT DISTINCT donor_id FROM donor_gifts
+          WHERE gift_date >= $1::date AND gift_date <= CURRENT_DATE
+        ),
+        donors_prev_12 AS (
+          SELECT DISTINCT donor_id FROM donor_gifts
+          WHERE gift_date >= $2::date AND gift_date < $1::date
+        ),
+        lapsed AS (
+          SELECT
+            p.donor_id,
+            COALESCE(SUM(g.amt), 0) AS ly_amt
+          FROM donors_prev_12 p
+          LEFT JOIN donors_last_12 l ON l.donor_id = p.donor_id
+          LEFT JOIN donor_gifts g
+            ON g.donor_id = p.donor_id
+            AND g.gift_date >= $2::date AND g.gift_date < $1::date
+          WHERE l.donor_id IS NULL
+          GROUP BY p.donor_id
+        )
+        SELECT
+          COUNT(*)::int AS cnt,
+          COALESCE(SUM(ly_amt), 0) AS total_amount
+        FROM lapsed
+        `,
+        [yearAgoStr, twoYearsAgoStr],
+        `
+        WITH ${donorGiftCte},
+        donors_last_12 AS (
+          SELECT DISTINCT donor_id FROM donor_gifts
+          WHERE gift_date >= $1::date AND gift_date <= CURRENT_DATE
+        ),
+        donors_prev_12 AS (
+          SELECT DISTINCT donor_id FROM donor_gifts
+          WHERE gift_date >= $2::date AND gift_date < $1::date
+        ),
+        lapsed AS (
+          SELECT
+            p.donor_id,
+            COALESCE(SUM(g.amt), 0) AS ly_amt,
+            MAX(g.gift_date) AS last_gift
+          FROM donors_prev_12 p
+          LEFT JOIN donors_last_12 l ON l.donor_id = p.donor_id
+          LEFT JOIN donor_gifts g
+            ON g.donor_id = p.donor_id
+            AND g.gift_date >= $2::date AND g.gift_date < $1::date
+          WHERE l.donor_id IS NULL
+          GROUP BY p.donor_id
+        )
+        SELECT
+          x.donor_id,
+          ${donorNameExpr} AS donor_name,
+          d.email,
+          d.phone,
+          TO_CHAR(x.last_gift, 'YYYY-MM-DD') AS last_gift,
+          x.ly_amt AS ly_amount
+        FROM lapsed x
+        LEFT JOIN donors d ON d.id = x.donor_id
+        ORDER BY x.ly_amt DESC NULLS LAST, x.donor_id
+        LIMIT $3 OFFSET $4
+        `,
+        [yearAgoStr, twoYearsAgoStr],
+        { amountLabel: "Total collection last year" },
+      );
+    }
+
+    if (card === "new_donors") {
+      return paginate(
+        "New donors (this month)",
+        "First completed gift in the current month (same window as the overview card)",
+        "donor",
+        [
+          { key: "donor_name", label: "Donor" },
+          { key: "email", label: "Email" },
+          { key: "phone", label: "Phone" },
+          { key: "first_gift", label: "First gift" },
+          { key: "lifetime_amount", label: "Lifetime value" },
+        ],
+        `
+        WITH ${donorGiftCte},
+        first_gift AS (
+          SELECT donor_id, MIN(gift_date) AS first_date
+          FROM donor_gifts
+          GROUP BY donor_id
+        )
+        SELECT COUNT(*)::int AS cnt
+        FROM first_gift f
+        WHERE f.first_date >= $1::date AND f.first_date <= $2::date
+        `,
+        [thisMonthStart, today],
+        `
+        WITH ${donorGiftCte},
+        first_gift AS (
+          SELECT donor_id, MIN(gift_date) AS first_date, SUM(amt) AS lifetime_amount
+          FROM donor_gifts
+          GROUP BY donor_id
+        )
+        SELECT
+          d.id AS donor_id,
+          ${donorNameExpr} AS donor_name,
+          d.email,
+          d.phone,
+          TO_CHAR(f.first_date, 'YYYY-MM-DD') AS first_gift,
+          f.lifetime_amount
+        FROM first_gift f
+        INNER JOIN donors d ON d.id = f.donor_id
+        WHERE f.first_date >= $1::date AND f.first_date <= $2::date
+        ORDER BY f.first_date DESC, d.id
+        LIMIT $3 OFFSET $4
+        `,
+        [thisMonthStart, today],
+      );
+    }
+
+    if (card === "reactivated") {
+      return paginate(
+        "Reactivated (this month)",
+        "Lapsed 12+ months, then gave again this month (same window as the overview card)",
+        "donor",
+        donorColumns,
+        `
+        WITH ${donorGiftCte},
+        last_gift AS (
+          SELECT donor_id, MAX(gift_date) AS last_date
+          FROM donor_gifts
+          GROUP BY donor_id
+        ),
+        reactivated AS (
+          SELECT DISTINCT g.donor_id
+          FROM donor_gifts g
+          INNER JOIN last_gift lg ON lg.donor_id = g.donor_id
+          WHERE g.gift_date >= $1::date AND g.gift_date <= $2::date
+            AND EXISTS (
+              SELECT 1 FROM donor_gifts older
+              WHERE older.donor_id = g.donor_id
+                AND older.gift_date < g.gift_date - INTERVAL '12 months'
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM donor_gifts mid
+              WHERE mid.donor_id = g.donor_id
+                AND mid.gift_date < $1::date
+                AND mid.gift_date >= $1::date - INTERVAL '12 months'
+            )
+        )
+        SELECT COUNT(*)::int AS cnt FROM reactivated
+        `,
+        [thisMonthStart, today],
+        `
+        WITH ${donorGiftCte},
+        last_gift AS (
+          SELECT donor_id, MAX(gift_date) AS last_date
+          FROM donor_gifts
+          GROUP BY donor_id
+        ),
+        reactivated AS (
+          SELECT DISTINCT g.donor_id
+          FROM donor_gifts g
+          INNER JOIN last_gift lg ON lg.donor_id = g.donor_id
+          WHERE g.gift_date >= $1::date AND g.gift_date <= $2::date
+            AND EXISTS (
+              SELECT 1 FROM donor_gifts older
+              WHERE older.donor_id = g.donor_id
+                AND older.gift_date < g.gift_date - INTERVAL '12 months'
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM donor_gifts mid
+              WHERE mid.donor_id = g.donor_id
+                AND mid.gift_date < $1::date
+                AND mid.gift_date >= $1::date - INTERVAL '12 months'
+            )
+        )
+        SELECT
+          d.id AS donor_id,
+          ${donorNameExpr} AS donor_name,
+          d.email,
+          d.phone,
+          TO_CHAR((SELECT MAX(gift_date) FROM donor_gifts g WHERE g.donor_id = d.id), 'YYYY-MM-DD') AS last_gift,
+          (SELECT COALESCE(SUM(amt), 0) FROM donor_gifts g WHERE g.donor_id = d.id) AS lifetime_amount
+        FROM reactivated r
+        INNER JOIN donors d ON d.id = r.donor_id
+        ORDER BY lifetime_amount DESC NULLS LAST, d.id
+        LIMIT $3 OFFSET $4
+        `,
+        [thisMonthStart, today],
+      );
+    }
+
+    if (card === "avg_ltv") {
+      return paginate(
+        "Donors by lifetime value",
+        "All donors with completed gifts, ranked by lifetime total",
+        "donor",
+        donorColumns,
+        `
+        WITH ${donorGiftCte}
+        SELECT COUNT(DISTINCT donor_id)::int AS cnt FROM donor_gifts
+        `,
+        [],
+        `
+        WITH ${donorGiftCte},
+        totals AS (
+          SELECT
+            donor_id,
+            SUM(amt) AS lifetime_amount,
+            MAX(gift_date) AS last_gift
+          FROM donor_gifts
+          GROUP BY donor_id
+        )
+        SELECT
+          d.id AS donor_id,
+          ${donorNameExpr} AS donor_name,
+          d.email,
+          d.phone,
+          TO_CHAR(t.last_gift, 'YYYY-MM-DD') AS last_gift,
+          t.lifetime_amount
+        FROM totals t
+        INNER JOIN donors d ON d.id = t.donor_id
+        ORDER BY t.lifetime_amount DESC NULLS LAST, d.id
+        LIMIT $1 OFFSET $2
+        `,
+        [],
+      );
+    }
+
+    // ── RFM segments ──────────────────────────────────────────────────
+    const rfmKey = card.startsWith("rfm_") ? card.slice(4) : "";
+    const rfmTitles: Record<string, string> = {
+      champions: "Champions",
+      loyal: "Loyal regulars",
+      new_quarter: "New this quarter",
+      at_risk: "At risk",
+      lapsed: "Lapsed (RFM)",
+      one_time: "One-time",
+    };
+    if (card.startsWith("rfm_") && rfmTitles[rfmKey]) {
+      const segment = rfmKey;
+      return paginate(
+        `RFM · ${rfmTitles[segment]}`,
+        "Donors in this segment (same rules as the overview cards)",
+        "donor",
+        [
+          ...donorColumns.slice(0, 4),
+          { key: "gift_count", label: "Gifts" },
+          { key: "lifetime_amount", label: "Lifetime value" },
+        ],
+        `
+        WITH ${donorGiftCte},
+        stats AS (
+          SELECT
+            donor_id,
+            COUNT(*)::int AS freq,
+            SUM(amt) AS total_amt,
+            MAX(gift_date) AS last_gift,
+            MIN(gift_date) AS first_gift,
+            CURRENT_DATE - MAX(gift_date) AS days_since
+          FROM donor_gifts
+          GROUP BY donor_id
+        ),
+        thresholds AS (
+          SELECT COALESCE(AVG(total_amt) * 1.5, 0) AS high_amt FROM stats
+        ),
+        tagged AS (
+          SELECT
+            s.donor_id,
+            CASE
+              WHEN s.days_since <= 90 AND s.freq >= 4 AND s.total_amt >= t.high_amt THEN 'champions'
+              WHEN s.days_since <= 90 AND s.freq >= 3 THEN 'loyal'
+              WHEN s.first_gift >= CURRENT_DATE - INTERVAL '90 days' THEN 'new_quarter'
+              WHEN s.days_since BETWEEN 181 AND 365 AND s.freq >= 2 THEN 'at_risk'
+              WHEN s.days_since > 365 THEN 'lapsed'
+              WHEN s.freq = 1 AND s.days_since > 90 THEN 'one_time'
+              ELSE 'other'
+            END AS segment
+          FROM stats s
+          CROSS JOIN thresholds t
+        )
+        SELECT COUNT(*)::int AS cnt FROM tagged WHERE segment = $1
+        `,
+        [segment],
+        `
+        WITH ${donorGiftCte},
+        stats AS (
+          SELECT
+            donor_id,
+            COUNT(*)::int AS freq,
+            SUM(amt) AS total_amt,
+            MAX(gift_date) AS last_gift,
+            MIN(gift_date) AS first_gift,
+            CURRENT_DATE - MAX(gift_date) AS days_since
+          FROM donor_gifts
+          GROUP BY donor_id
+        ),
+        thresholds AS (
+          SELECT COALESCE(AVG(total_amt) * 1.5, 0) AS high_amt FROM stats
+        ),
+        tagged AS (
+          SELECT
+            s.*,
+            CASE
+              WHEN s.days_since <= 90 AND s.freq >= 4 AND s.total_amt >= t.high_amt THEN 'champions'
+              WHEN s.days_since <= 90 AND s.freq >= 3 THEN 'loyal'
+              WHEN s.first_gift >= CURRENT_DATE - INTERVAL '90 days' THEN 'new_quarter'
+              WHEN s.days_since BETWEEN 181 AND 365 AND s.freq >= 2 THEN 'at_risk'
+              WHEN s.days_since > 365 THEN 'lapsed'
+              WHEN s.freq = 1 AND s.days_since > 90 THEN 'one_time'
+              ELSE 'other'
+            END AS segment
+          FROM stats s
+          CROSS JOIN thresholds t
+        )
+        SELECT
+          d.id AS donor_id,
+          ${donorNameExpr} AS donor_name,
+          d.email,
+          d.phone,
+          TO_CHAR(tg.last_gift, 'YYYY-MM-DD') AS last_gift,
+          tg.freq AS gift_count,
+          tg.total_amt AS lifetime_amount
+        FROM tagged tg
+        INNER JOIN donors d ON d.id = tg.donor_id
+        WHERE tg.segment = $1
+        ORDER BY tg.total_amt DESC NULLS LAST, d.id
+        LIMIT $2 OFFSET $3
+        `,
+        [segment],
+      );
+    }
+
+    // ── Plan health cards ─────────────────────────────────────────────
+    const openSubsFilter = `
+      COALESCE(s.is_archived, false) = false
+      AND s.parent_id IS NULL
+      AND COALESCE(s.record_type, 'subscription') = 'subscription'
+      AND LOWER(COALESCE(s.status, '')) NOT IN ('cancelled', 'canceled')
+    `;
+    const paidExists = `
+      EXISTS (
+        SELECT 1 FROM recurring_donations i
+        WHERE i.parent_id = s.id
+          AND COALESCE(i.is_archived, false) = false
+          AND LOWER(COALESCE(i.status, '')) IN ${COMPLETED_INST}
+      )
+    `;
+
+    const planDonorJoin = `
+      LEFT JOIN donors d ON d.id = s.donor_id
+    `;
+
+    if (
+      card === "registered_plans" ||
+      card === "committed_monthly" ||
+      card === "paying_plans" ||
+      card === "never_paid" ||
+      card === "awaiting_first"
+    ) {
+      const titles: Record<string, { title: string; subtitle: string; filter: string }> = {
+        registered_plans: {
+          title: "Registered plans",
+          subtitle: "Open subscriptions (not cancelled)",
+          filter: "TRUE",
+        },
+        committed_monthly: {
+          title: "Committed monthly · plans",
+          subtitle: "Same open subscriptions that make up committed monthly",
+          filter: "TRUE",
+        },
+        paying_plans: {
+          title: "Paying plans",
+          subtitle: "At least one completed installment",
+          filter: paidExists,
+        },
+        never_paid: {
+          title: "Never paid · plans",
+          subtitle: "No completed installment yet",
+          filter: `NOT ${paidExists}`,
+        },
+        awaiting_first: {
+          title: "Awaiting 1st installment",
+          subtitle: "Never-paid plans (value listed as plan amount)",
+          filter: `NOT ${paidExists}`,
+        },
+      };
+      const meta = titles[card];
+      return paginate(
+        meta.title,
+        meta.subtitle,
+        "plan",
+        planColumns,
+        `
+        SELECT COUNT(*)::int AS cnt
+        FROM recurring_donations s
+        WHERE ${openSubsFilter}
+          AND (${meta.filter})
+        `,
+        [],
+        `
+        SELECT
+          s.id AS plan_id,
+          s.donor_id,
+          ${donorNameExpr} AS donor_name,
+          d.email,
+          d.phone,
+          COALESCE(s.amount, 0) AS plan_amount,
+          COALESCE(s.status, '') AS status,
+          TO_CHAR(s.created_at, 'YYYY-MM-DD') AS created_at
+        FROM recurring_donations s
+        ${planDonorJoin}
+        WHERE ${openSubsFilter}
+          AND (${meta.filter})
+        ORDER BY COALESCE(s.amount, 0) DESC, s.id
+        LIMIT $1 OFFSET $2
+        `,
+        [],
+      );
+    }
+
+    if (card === "collected_in_period" || card === "collected_this_month") {
+      const rangeStart = card === "collected_in_period" ? bounds.start : thisMonthStart;
+      const rangeEnd = card === "collected_in_period" ? bounds.end : today;
+      return paginate(
+        card === "collected_in_period"
+          ? `Collected in ${bounds.label}`
+          : "Collected this month so far",
+        "Completed installments in the date range",
+        "plan",
+        [
+          { key: "donor_name", label: "Donor" },
+          { key: "email", label: "Email" },
+          { key: "paid_total", label: "Amount" },
+          { key: "paid_on", label: "Paid on" },
+          { key: "status", label: "Status" },
+        ],
+        `
+        SELECT COUNT(*)::int AS cnt
+        FROM recurring_donations i
+        WHERE COALESCE(i.is_archived, false) = false
+          AND i.parent_id IS NOT NULL
+          AND LOWER(COALESCE(i.status, '')) IN ${COMPLETED_INST}
+          AND COALESCE(DATE(i.paid_at), DATE(i.created_at)) >= $1::date
+          AND COALESCE(DATE(i.paid_at), DATE(i.created_at)) <= $2::date
+        `,
+        [rangeStart, rangeEnd],
+        `
+        SELECT
+          i.id AS plan_id,
+          i.donor_id,
+          ${donorNameExpr} AS donor_name,
+          d.email,
+          COALESCE(i.amount, 0) AS paid_total,
+          TO_CHAR(COALESCE(DATE(i.paid_at), DATE(i.created_at)), 'YYYY-MM-DD') AS paid_on,
+          COALESCE(i.status, '') AS status
+        FROM recurring_donations i
+        LEFT JOIN donors d ON d.id = i.donor_id
+        WHERE COALESCE(i.is_archived, false) = false
+          AND i.parent_id IS NOT NULL
+          AND LOWER(COALESCE(i.status, '')) IN ${COMPLETED_INST}
+          AND COALESCE(DATE(i.paid_at), DATE(i.created_at)) >= $1::date
+          AND COALESCE(DATE(i.paid_at), DATE(i.created_at)) <= $2::date
+        ORDER BY COALESCE(DATE(i.paid_at), DATE(i.created_at)) DESC, i.id
+        LIMIT $3 OFFSET $4
+        `,
+        [rangeStart, rangeEnd],
+      );
+    }
+
+    // Never-paid by age buckets
+    const ageMap: Record<string, { title: string; where: string }> = {
+      never_age_0_7: {
+        title: "Never-paid · 0–7 days",
+        where: "age_days BETWEEN 0 AND 7",
+      },
+      never_age_8_30: {
+        title: "Never-paid · 8–30 days",
+        where: "age_days BETWEEN 8 AND 30",
+      },
+      never_age_31_90: {
+        title: "Never-paid · 31–90 days",
+        where: "age_days BETWEEN 31 AND 90",
+      },
+      never_age_90_plus: {
+        title: "Never-paid · 90+ days",
+        where: "age_days > 90",
+      },
+    };
+    if (ageMap[card]) {
+      const meta = ageMap[card];
+      return paginate(
+        meta.title,
+        "Open subscriptions with no completed installment",
+        "plan",
+        [
+          ...planColumns.slice(0, 4),
+          { key: "age_days", label: "Age (days)" },
+          { key: "created_at", label: "Signed up" },
+        ],
+        `
+        WITH never_paid AS (
+          SELECT
+            s.id,
+            CURRENT_DATE - DATE(s.created_at) AS age_days
+          FROM recurring_donations s
+          WHERE ${openSubsFilter}
+            AND NOT ${paidExists}
+        )
+        SELECT COUNT(*)::int AS cnt FROM never_paid WHERE ${meta.where}
+        `,
+        [],
+        `
+        WITH never_paid AS (
+          SELECT
+            s.id AS plan_id,
+            s.donor_id,
+            s.amount,
+            s.status,
+            s.created_at,
+            CURRENT_DATE - DATE(s.created_at) AS age_days
+          FROM recurring_donations s
+          WHERE ${openSubsFilter}
+            AND NOT ${paidExists}
+        )
+        SELECT
+          np.plan_id,
+          np.donor_id,
+          ${donorNameExpr} AS donor_name,
+          d.email,
+          d.phone,
+          COALESCE(np.amount, 0) AS plan_amount,
+          np.age_days,
+          TO_CHAR(np.created_at, 'YYYY-MM-DD') AS created_at
+        FROM never_paid np
+        LEFT JOIN donors d ON d.id = np.donor_id
+        WHERE ${meta.where}
+        ORDER BY np.age_days DESC, np.plan_id
+        LIMIT $1 OFFSET $2
+        `,
+        [],
+      );
+    }
+
+    throw new Error(`Unknown card: ${card}`);
   }
 }

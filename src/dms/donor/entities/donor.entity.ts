@@ -241,4 +241,25 @@ export class Donor extends BaseEntity {
       source?: string;
     }>;
   } | null;
+
+  /**
+   * Donor merge / dedup — additive only.
+   * When set, this profile was merged into another donor (soft-retired).
+   */
+  @Column({ type: "int", nullable: true, default: null })
+  merged_into_donor_id: number | null;
+
+  @ManyToOne(() => Donor, { nullable: true, eager: false, onDelete: "SET NULL" })
+  @JoinColumn({ name: "merged_into_donor_id" })
+  merged_into_donor: Donor | null;
+
+  @Column({ type: "timestamptz", nullable: true, default: null })
+  merged_at: Date | null;
+
+  /** Extra phones/emails kept when merging duplicates with different contacts. */
+  @Column({ type: "jsonb", nullable: true, default: null })
+  alternate_contacts: {
+    phones?: string[];
+    emails?: string[];
+  } | null;
 }

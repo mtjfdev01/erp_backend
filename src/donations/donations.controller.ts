@@ -490,8 +490,21 @@ export class DonationsController {
         filters.donation_method = "in_kind";
       }
 
+      // Donor / CSR profile embeds already scope to one entity — do not force
+      // online-only (website) or offline-only, or CSR fund_raising gifts vanish.
+      const isProfileDonationsList =
+        filters._profile_donations === true ||
+        filters._profile_donations === "true" ||
+        (filters._csr_donor_id != null && filters._csr_donor_id !== "") ||
+        (filters.organization_id != null && filters.organization_id !== "") ||
+        (filters.donor_id != null && filters.donor_id !== "");
+
       // Inject donation_source filter based on user permissions (skip when listing in-kind hub)
-      if (!isInKindListRequest && filters.donation_method !== "in_kind") {
+      if (
+        !isProfileDonationsList &&
+        !isInKindListRequest &&
+        filters.donation_method !== "in_kind"
+      ) {
         if (!sourceAccess.online && sourceAccess.offline) {
           // User can only see offline donations (everything except 'website')
           filters._donation_source_not = "website";

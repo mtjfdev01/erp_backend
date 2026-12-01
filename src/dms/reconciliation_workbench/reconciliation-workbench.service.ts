@@ -122,7 +122,8 @@ export class ReconciliationWorkbenchService {
     const ageBucket = query.age_bucket || "all";
     const search = (query.search || "").trim();
     const page = Math.max(1, Number(query.page) || 1);
-    const limit = Math.max(1, Math.min(100, Number(query.limit) || 20));
+    // Allow large limits for "Show All" (capped at 10k)
+    const limit = Math.max(1, Math.min(10000, Number(query.limit) || 20));
 
     // 1. Gather pending items according to tab selection
     const allPendingItems: NormalizedWorkbenchItem[] = [];

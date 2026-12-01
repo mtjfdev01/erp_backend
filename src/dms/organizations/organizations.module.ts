@@ -10,6 +10,7 @@ import { OrganizationBranch } from "./entities/organization-branch.entity";
 import { DonorOrganizationAffiliation } from "./entities/donor-organization-affiliation.entity";
 import { CsrPoc } from "./entities/csr-poc.entity";
 import { Donor } from "../donor/entities/donor.entity";
+import { Donation } from "../../donations/entities/donation.entity";
 import { CsrDonorPipelineStageHistory } from "./pipeline/entities/csr-donor-pipeline-stage-history.entity";
 import { CsrDonorAuditLog } from "./audit/entities/csr-donor-audit-log.entity";
 import { CsrDonorAuditService } from "./audit/csr-donor-audit.service";
@@ -23,6 +24,7 @@ import { PermissionsModule } from "../../permissions/permissions.module";
       DonorOrganizationAffiliation,
       CsrPoc,
       Donor,
+      Donation,
       CsrDonorPipelineStageHistory,
       CsrDonorAuditLog,
     ]),

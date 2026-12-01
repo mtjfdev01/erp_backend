@@ -4,7 +4,7 @@ import {
   BadRequestException,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository, IsNull, SelectQueryBuilder } from "typeorm";
+import { Brackets, Repository, IsNull, SelectQueryBuilder } from "typeorm";
 import { Organization } from "./entities/organization.entity";
 import { OrganizationBranch } from "./entities/organization-branch.entity";
 import {
@@ -17,6 +17,7 @@ import { CreateAffiliationDto } from "./dto/create-affiliation.dto";
 import { CreateOrganizationBranchDto } from "./dto/create-organization-branch.dto";
 import { UpdateOrganizationBranchDto } from "./dto/update-organization-branch.dto";
 import { Donor } from "../donor/entities/donor.entity";
+import { Donation } from "../../donations/entities/donation.entity";
 import { CsrPocsService, CsrPocListParams } from "./csr-pocs.service";
 import { CsrDonorPipelineStageHistory } from "./pipeline/entities/csr-donor-pipeline-stage-history.entity";
 import { ChangePipelineStageDto } from "../donor/dto/change-pipeline-stage.dto";
@@ -44,6 +45,23 @@ export type OrganizationBranchTreeNode = OrganizationBranch & {
   sub_branches: OrganizationBranch[];
 };
 
+export interface CsrDonorDonationStats {
+  total_donations: number;
+  total_donated: number;
+  currency: string;
+  first_donation: {
+    date: Date | string;
+    amount: number;
+    currency: string;
+  } | null;
+  last_donation: {
+    date: Date | string;
+    amount: number;
+    currency: string;
+  } | null;
+  recurring_active: boolean;
+}
+
 @Injectable()
 export class OrganizationsService {
   constructor(
@@ -55,6 +73,8 @@ export class OrganizationsService {
     private readonly affiliationRepo: Repository<DonorOrganizationAffiliation>,
     @InjectRepository(Donor)
     private readonly donorRepo: Repository<Donor>,
+    @InjectRepository(Donation)
+    private readonly donationRepo: Repository<Donation>,
     @InjectRepository(CsrDonorPipelineStageHistory)
     private readonly pipelineHistoryRepo: Repository<CsrDonorPipelineStageHistory>,
     private readonly csrPocsService: CsrPocsService,
@@ -223,8 +243,104 @@ export class OrganizationsService {
     }));
   }
 
+  /**
+   * Completed-donation aggregates for CSR donor profile stats cards.
+   * Scope matches donations list / hub: organization_id OR csr_poc_id OR legacy POC donor.
+   */
+  async buildCsrDonorDonationStats(
+    csrDonorId: number,
+  ): Promise<CsrDonorDonationStats> {
+    const completedQb = () =>
+      this.donationRepo
+        .createQueryBuilder("donation")
+        .where("donation.is_archived = false")
+        .andWhere("LOWER(donation.status) = :status", { status: "completed" })
+        .andWhere(
+          new Brackets((qb) => {
+            qb.where("donation.organization_id = :csrDonorId", { csrDonorId })
+              .orWhere(
+                `donation.csr_poc_id IN (
+                  SELECT poc.id
+                  FROM csr_pocs poc
+                  WHERE poc.csr_donor_id = :csrDonorIdPoc
+                    AND poc.is_archived = false
+                )`,
+                { csrDonorIdPoc: csrDonorId },
+              )
+              .orWhere(
+                `donation.donor_id IN (
+                  SELECT poc.legacy_donor_id
+                  FROM csr_pocs poc
+                  WHERE poc.csr_donor_id = :csrDonorIdLegacy
+                    AND poc.legacy_donor_id IS NOT NULL
+                    AND poc.is_archived = false
+                )`,
+                { csrDonorIdLegacy: csrDonorId },
+              );
+          }),
+        );
+
+    const aggregates = await completedQb()
+      .select("COUNT(donation.id)", "total_donations")
+      .addSelect(
+        "COALESCE(SUM(COALESCE(donation.paid_amount, donation.amount, 0)), 0)",
+        "total_donated",
+      )
+      .getRawOne<{ total_donations: string; total_donated: string }>();
+
+    const first = await completedQb()
+      .orderBy("donation.date", "ASC")
+      .addOrderBy("donation.created_at", "ASC")
+      .limit(1)
+      .getOne();
+
+    const last = await completedQb()
+      .orderBy("donation.date", "DESC")
+      .addOrderBy("donation.created_at", "DESC")
+      .limit(1)
+      .getOne();
+
+    const recurringActiveCount = await this.donorRepo
+      .createQueryBuilder("donor")
+      .where("donor.recurring = true")
+      .andWhere("donor.is_archived = false")
+      .andWhere(
+        `donor.id IN (
+          SELECT poc.legacy_donor_id
+          FROM csr_pocs poc
+          WHERE poc.csr_donor_id = :csrDonorIdRecurring
+            AND poc.legacy_donor_id IS NOT NULL
+            AND poc.is_archived = false
+        )`,
+        { csrDonorIdRecurring: csrDonorId },
+      )
+      .getCount();
+
+    const currency = last?.currency || first?.currency || "PKR";
+    const toDonationRef = (row: Donation | null) => {
+      if (!row) return null;
+      return {
+        date: row.date || row.created_at,
+        amount: Number(row.paid_amount ?? row.amount ?? 0),
+        currency: row.currency || currency,
+      };
+    };
+
+    return {
+      total_donations: Number(aggregates?.total_donations || 0),
+      total_donated: Number(aggregates?.total_donated || 0),
+      currency,
+      first_donation: toDonationRef(first),
+      last_donation: toDonationRef(last),
+      recurring_active: recurringActiveCount > 0,
+    };
+  }
+
   async findOne(id: number): Promise<
-    Organization & { branch_tree: OrganizationBranchTreeNode[] }
+    Organization & {
+      branch_tree: OrganizationBranchTreeNode[];
+      donation_stats: CsrDonorDonationStats;
+    }
   > {
     const org = await this.orgRepo.findOne({
       where: { id, is_archived: false },
@@ -233,11 +349,15 @@ export class OrganizationsService {
     if (!org) throw new NotFoundException(`Organization ${id} not found`);
 
     const branch_tree = this.buildBranchTree(org.branches || []);
+    const donation_stats = await this.buildCsrDonorDonationStats(id);
     const result = this.withEffectivePipelineStage(
-      Object.assign(org, { branch_tree }),
+      Object.assign(org, { branch_tree, donation_stats }),
     );
     (result as any).created_by = this.pickAuditActor((result as any).created_by);
-    return result;
+    return result as Organization & {
+      branch_tree: OrganizationBranchTreeNode[];
+      donation_stats: CsrDonorDonationStats;
+    };
   }
 
   async update(id: number, dto: UpdateOrganizationDto, user?: any): Promise<Organization> {
@@ -263,7 +383,12 @@ export class OrganizationsService {
         : {}),
       ...(dto.is_active !== undefined ? { is_active: dto.is_active } : {}),
     });
-    const { branch_tree: _t, effective_pipeline_stage: _e, ...toSave } = org as any;
+    const {
+      branch_tree: _t,
+      effective_pipeline_stage: _e,
+      donation_stats: _ds,
+      ...toSave
+    } = org as any;
     const saved = await this.orgRepo.save(toSave);
     const patchForAudit: Record<string, unknown> = {};
     for (const key of Object.keys(dto)) {
