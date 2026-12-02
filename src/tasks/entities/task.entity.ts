@@ -254,4 +254,10 @@ export class Task {
 
   @Column({ type: "int", nullable: true })
   source_id: number; // The ID of the source entity
+
+  @Column({ type: "varchar", nullable: true })
+  source_chat_id: string | null;
+
+  @Column({ type: "varchar", nullable: true })
+  source_message_id: string | null;
 }
