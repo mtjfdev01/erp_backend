@@ -44,6 +44,7 @@ async function bootstrap() {
     "https://erp.mtjfoundation.pk",
     "https://chattask.up.railway.app",
     "https://mtjf-erp-backend.up.railway.app",
+    "https://chat-task-gamma.vercel.app",
   ];
 
   // Normalize origin for comparison (remove trailing slash, convert to lowercase)
