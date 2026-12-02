@@ -34,6 +34,7 @@ const WS_ALLOWED_ORIGINS = [
   "https://18.143.123.75",
   "https://chattask.up.railway.app",
   "https://mtjf-erp-backend.up.railway.app",
+  "https://chat-task-gamma.vercel.app",
 ];
 
 @WebSocketGateway({
