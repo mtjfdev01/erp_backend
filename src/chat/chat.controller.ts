@@ -375,6 +375,33 @@ export class ChatController {
     }
   }
 
+  @Post('messages/:id/delete')
+  @Delete('messages/:id')
+  async deleteMessage(
+    @Param('id') id: string,
+    @Body() body: { mode?: 'for_me' | 'for_everyone'; userId?: string },
+    @Query('mode') queryMode: 'for_me' | 'for_everyone',
+    @Req() req: any,
+    @Res() res: Response
+  ) {
+    try {
+      const user = req?.user;
+      const userId = user?.id ? String(user.id) : (body?.userId ? String(body.userId) : '');
+      const mode = body?.mode || queryMode || 'for_me';
+      const result = await this.chatService.deleteMessage(id, mode, userId);
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        data: result,
+      });
+    } catch (err: any) {
+      const status = err?.status || HttpStatus.BAD_REQUEST;
+      return res.status(status).json({
+        success: false,
+        message: err?.message || 'Failed to delete message',
+      });
+    }
+  }
+
   @Patch('messages/:id/task-link')
   async linkMessageToTask(
     @Param('id') id: string,

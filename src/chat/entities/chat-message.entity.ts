@@ -87,6 +87,18 @@ export class ChatMessageEntity {
   @Column({ type: 'boolean', default: false })
   is_deleted: boolean;
 
+  @Column({ type: 'jsonb', default: [] })
+  deleted_for: string[];
+
+  @Column({ type: 'boolean', default: false })
+  deleted_for_everyone: boolean;
+
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  deleted_at: Date | null;
+
+  @Column({ type: 'varchar', length: 60, nullable: true })
+  deleted_by: string | null;
+
   @Column({ type: 'boolean', default: false })
   is_encrypted: boolean;
 
