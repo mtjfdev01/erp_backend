@@ -251,6 +251,60 @@ export class DonationBoxDonationService {
   /**
    * Create a new donation box collection record
    */
+  /**
+   * Only an assigned FRD officer, a manager of any assignee, or super_admin
+   * may add a collection for this box.
+   */
+  private async assertCanAddCollectionForBox(
+    box: DonationBox,
+    currentUserId?: number,
+  ): Promise<void> {
+    const userId = Number(currentUserId);
+    if (!Number.isFinite(userId) || userId <= 0 || userId === -1) {
+      throw new ForbiddenException(
+        "Authentication required to add a collection",
+      );
+    }
+
+    if (await this.permissionsService.hasPermission(userId, "super_admin")) {
+      return;
+    }
+
+    const assignedIds = Array.from(
+      new Set(
+        (box.assignedUsers || [])
+          .map((u) => Number(u?.id))
+          .filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    );
+
+    if (assignedIds.includes(userId)) {
+      return;
+    }
+
+    if (assignedIds.length > 0) {
+      const managesAssignee = await this.userRepository
+        .createQueryBuilder("u")
+        .where("u.id IN (:...ids)", { ids: assignedIds })
+        .andWhere("u.is_archived = false")
+        .andWhere(
+          `(u.manager_id = :mid OR EXISTS (
+            SELECT 1 FROM user_managers um
+            WHERE um.user_id = u.id AND um.manager_id = :mid
+          ))`,
+          { mid: userId },
+        )
+        .getCount();
+      if (managesAssignee > 0) {
+        return;
+      }
+    }
+
+    throw new ForbiddenException(
+      "Only an assigned officer, their manager, or a super admin can add a collection for this donation box",
+    );
+  }
+
   async create(
     createDonationBoxDonationDto: CreateDonationBoxDonationDto,
     currentUserId?: number,
@@ -259,6 +313,7 @@ export class DonationBoxDonationService {
       // Validate that donation box exists
       const donationBox = await this.donationBoxRepository.findOne({
         where: { id: createDonationBoxDonationDto.donation_box_id },
+        relations: ["assignedUsers"],
       });
 
       if (!donationBox) {
@@ -276,6 +331,8 @@ export class DonationBoxDonationService {
           "Collections can only be added for active donation boxes",
         );
       }
+
+      await this.assertCanAddCollectionForBox(donationBox, currentUserId);
 
       // Validate collection amount
       if (createDonationBoxDonationDto.collection_amount < 0) {

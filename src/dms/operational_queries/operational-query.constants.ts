@@ -124,10 +124,11 @@ const MANAGER_APPROVAL = {
 
 const DONATION_LOGGED_BASE = {
   kind: OperationalQueryKind.INFORMATIVE,
+  /** Fully system-driven — no modal, reason, or approver picker. */
   approver:
-    "No Operational Query decision. Reconcilers (regional sellers) approve in Reconciliation Workbench.",
+    "Fully automated — no user input. No Operational Query approve/reject. Reconcilers act in Reconciliation Workbench.",
   actions:
-    "FYI only on Operational Queries. Managers can open the donation record. Reconcilers open Reconciliation Workbench to approve or reject.",
+    "Created automatically when the donation/collection/subscription is saved. No reason or other fields from the user. Managers get FYI with a record link; reconcilers open Workbench to approve or reject.",
   allowSelfApproval: true as const,
   decider: "direct_manager" as const,
 };
@@ -169,17 +170,12 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
     key: "donation_box_donation.collection_logged",
     kind: OperationalQueryKind.INFORMATIVE,
     module: "Donation Box Collections",
-    operation: "Collection logged (notify managers + reconcilers)",
+    operation: "Collection logged (automated notify)",
     subjectType: "donation_box_donation",
     action: "collection_logged",
-    approver:
-      "No Operational Query decision. Reconcilers approve the collection in Reconciliation Workbench.",
-    actions:
-      "FYI only on Operational Queries. Reconcilers open the record in Reconciliation Workbench (Donation Box tab) and approve or reject there.",
+    ...DONATION_LOGGED_BASE,
     notifications:
-      "Notifies the collector's manager(s) and users with donation-box collection reconciler permission.",
-    allowSelfApproval: true,
-    decider: "direct_manager",
+      "Automated on collection save — notifies the collector's manager(s) and donation-box collection reconcilers. No user reason/input.",
     notify: ["direct_manager", "box_collection_reconcilers"],
     notificationLinkTemplate:
       "/dms/reconciliation-workbench?tab=donation_box&search={subject_id}",
@@ -190,11 +186,11 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
     key: "donation.logged_offline",
     ...DONATION_LOGGED_BASE,
     module: "Offline Donations",
-    operation: "Offline donation logged",
     subjectType: "donation",
     action: "logged_offline",
+    operation: "Offline donation logged (automated)",
     notifications:
-      "Notifies the creator's manager(s) and offline donation reconcilers (regional sellers).",
+      "Automated on donation save — notifies managers + offline reconcilers. No user reason/input.",
     notify: ["direct_manager", "offline_donation_reconcilers"],
     notificationLinkTemplate:
       "/dms/reconciliation-workbench?tab=offline&search={subject_id}",
@@ -205,11 +201,11 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
     key: "donation.logged_online",
     ...DONATION_LOGGED_BASE,
     module: "Online Donations",
-    operation: "Online donation logged",
     subjectType: "donation",
     action: "logged_online",
+    operation: "Online donation logged (automated)",
     notifications:
-      "Notifies the creator's manager(s) and online donation reconcilers (regional sellers).",
+      "Automated on donation save — notifies managers + online reconcilers. No user reason/input.",
     notify: ["direct_manager", "online_donation_reconcilers"],
     notificationLinkTemplate:
       "/dms/reconciliation-workbench?tab=online&search={subject_id}",
@@ -220,11 +216,11 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
     key: "donation.logged_in_kind",
     ...DONATION_LOGGED_BASE,
     module: "In-Kind Donations",
-    operation: "In-kind donation logged",
     subjectType: "donation",
     action: "logged_in_kind",
+    operation: "In-kind donation logged (automated)",
     notifications:
-      "Notifies the creator's manager(s) and in-kind donation reconcilers (regional sellers).",
+      "Automated on donation save — notifies managers + in-kind reconcilers. No user reason/input.",
     notify: ["direct_manager", "in_kind_donation_reconcilers"],
     notificationLinkTemplate:
       "/dms/reconciliation-workbench?tab=in_kind&search={subject_id}",
@@ -235,11 +231,11 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
     key: "donation.logged_csr",
     ...DONATION_LOGGED_BASE,
     module: "CSR Donations",
-    operation: "CSR donation logged",
     subjectType: "donation",
     action: "logged_csr",
+    operation: "CSR donation logged (automated)",
     notifications:
-      "Notifies the creator's manager(s) and offline donation reconcilers (regional sellers).",
+      "Automated on donation save — notifies managers + offline reconcilers. No user reason/input.",
     notify: ["direct_manager", "offline_donation_reconcilers"],
     notificationLinkTemplate:
       "/dms/reconciliation-workbench?tab=offline&search={subject_id}",
@@ -250,11 +246,11 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
     key: "recurring_donation.subscription_logged",
     ...DONATION_LOGGED_BASE,
     module: "Recurring Donations",
-    operation: "Recurring subscription logged",
     subjectType: "recurring_donation",
     action: "subscription_logged",
+    operation: "Recurring subscription logged (automated)",
     notifications:
-      "Notifies the creator's manager(s) and recurring donation reconcilers (regional sellers).",
+      "Automated on subscription save — notifies managers + recurring reconcilers. No user reason/input.",
     notify: ["direct_manager", "recurring_donation_reconcilers"],
     notificationLinkTemplate:
       "/dms/reconciliation-workbench?tab=recurring&recurring_sub_tab=subscriptions&search={subject_id}",
@@ -265,11 +261,11 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
     key: "recurring_donation.installment_logged",
     ...DONATION_LOGGED_BASE,
     module: "Recurring Donations",
-    operation: "Recurring installment(s) logged",
     subjectType: "recurring_donation",
     action: "installment_logged",
+    operation: "Recurring installment(s) logged (automated)",
     notifications:
-      "Notifies the creator's manager(s) and recurring donation reconcilers (regional sellers).",
+      "Automated when installments are added — notifies managers + recurring reconcilers. No user reason/input.",
     notify: ["direct_manager", "recurring_donation_reconcilers"],
     notificationLinkTemplate:
       "/dms/reconciliation-workbench?tab=recurring&recurring_sub_tab=installments&search={subject_id}",
@@ -349,7 +345,7 @@ export function listQueryKindLegend() {
       kind: OperationalQueryKind.INFORMATIVE,
       label: "Informative",
       description:
-        "FYI only — e.g. a collector deposited an amount from a donation box. No approval step.",
+        "Fully automated FYI (e.g. donation/collection logged). No user reason or form — managers are notified; reconcilers approve in Workbench.",
       enabled: true,
     },
     {
@@ -361,4 +357,4 @@ export function listQueryKindLegend() {
     },
   ];
 }
-
+

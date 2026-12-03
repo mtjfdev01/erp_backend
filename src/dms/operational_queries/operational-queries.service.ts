@@ -888,7 +888,8 @@ export class OperationalQueriesService {
     subjectId: number;
     action: string;
     title: string;
-    reason: string;
+    /** Optional auto-summary — never collected from a user form for these flows */
+    reason?: string | null;
     payload?: Record<string, unknown>;
     previousPayload?: Record<string, unknown>;
     subjectMeta?: Record<string, unknown> | null;
@@ -950,7 +951,7 @@ export class OperationalQueriesService {
       subject_id: Number(params.subjectId),
       action: params.action,
       title: String(params.title || "").trim() || workflow.operation,
-      reason: String(params.reason || "").trim() || workflow.operation,
+      reason: String(params.reason || "").trim() || null,
       payload: params.payload || {},
       previous_payload: params.previousPayload || {},
       subject_meta: params.subjectMeta || null,
@@ -970,19 +971,24 @@ export class OperationalQueriesService {
       ...(saved.subject_meta || {}),
       workbench_link: workbenchLink,
       record_link: managerLink,
+      automated: true,
     };
     await this.queryRepo.save(saved);
+
+    const noticeMessage =
+      String(saved.reason || "").trim() || saved.title || workflow.operation;
 
     await this.recordActivity({
       operationalQueryId: saved.id,
       activityType: OperationalQueryActivityType.NOTICE_CREATED,
       actorId: requesterId,
-      message: saved.reason,
+      message: noticeMessage,
       meta: {
         subject_type: saved.subject_type,
         subject_id: saved.subject_id,
         action: saved.action,
         notify_user_ids: saved.notify_user_ids,
+        automated: true,
       },
     });
 
@@ -1006,13 +1012,14 @@ export class OperationalQueriesService {
       subject_id: saved.subject_id,
       action: saved.action,
       activity: OperationalQueryActivityType.NOTICE_CREATED,
+      automated: true,
     };
 
     await this.notifyUsers(
       managerOnly,
       {
         title: saved.title,
-        message: saved.reason,
+        message: noticeMessage,
         type: NotificationType.INFO,
         link: managerLink,
         metadata: metaBase,
@@ -1023,7 +1030,7 @@ export class OperationalQueriesService {
       this.uniqueIds([...reconcilerAll, ...leftovers]),
       {
         title: saved.title,
-        message: saved.reason,
+        message: noticeMessage,
         type: NotificationType.INFO,
         link: workbenchLink,
         metadata: metaBase,

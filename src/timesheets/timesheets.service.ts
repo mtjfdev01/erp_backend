@@ -10,6 +10,9 @@ import { WorkLog } from "./entities/work-log.entity";
 import { CreateWorkLogDto } from "./dto/create-work-log.dto";
 import { UpdateWorkLogDto } from "./dto/update-work-log.dto";
 import { Task } from "../tasks/entities/task.entity";
+import { User } from "../users/user.entity";
+import { DataScopeService } from "../permissions/data-scope/data-scope.service";
+import { PermissionsService } from "../permissions/permissions.service";
 
 @Injectable()
 export class TimesheetsService {
@@ -18,6 +21,10 @@ export class TimesheetsService {
     private readonly workLogRepo: Repository<WorkLog>,
     @InjectRepository(Task)
     private readonly taskRepo: Repository<Task>,
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
+    private readonly dataScopeService: DataScopeService,
+    private readonly permissionsService: PermissionsService,
   ) {}
 
   private computeDurationSeconds(startedAt: Date, endedAt: Date): number {
@@ -235,6 +242,293 @@ export class TimesheetsService {
       totals: {
         duration_seconds: Number(totalsRaw?.duration_seconds || 0),
         entry_count: total,
+      },
+    };
+  }
+
+  private inclusiveEndDate(endDate?: string): Date | null {
+    if (!endDate) return null;
+    const end = new Date(endDate);
+    if (Number.isNaN(end.getTime())) return null;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(endDate))) {
+      end.setHours(23, 59, 59, 999);
+    }
+    return end;
+  }
+
+  private formatUserName(user?: {
+    first_name?: string | null;
+    last_name?: string | null;
+    email?: string | null;
+    id?: number;
+  } | null): string {
+    if (!user) return "Unknown";
+    const name = `${user.first_name || ""} ${user.last_name || ""}`.trim();
+    return name || user.email || `User #${user.id}`;
+  }
+
+  /**
+   * Resolve which user ids a manager may see on the timesheets dashboard.
+   * Defaults to entire reporting tree (reportees only).
+   */
+  async resolveDashboardUserIds(params: {
+    managerId: number;
+    teamFilter?: string | null;
+    teamFilterUserId?: string | number | null;
+  }): Promise<number[]> {
+    const managerId = Number(params.managerId);
+    if (!managerId) return [];
+
+    const mode = String(params.teamFilter || "entire")
+      .trim()
+      .toLowerCase();
+    const permissions =
+      await this.permissionsService.getUserPermissions(managerId);
+    const manager = await this.userRepo.findOne({
+      where: { id: managerId },
+      select: ["id", "role"],
+    });
+    const isSuperAdmin = this.dataScopeService.isSuperAdmin(
+      manager?.role,
+      permissions,
+    );
+
+    if (mode === "me") {
+      return [managerId];
+    }
+
+    if (mode === "user") {
+      const pick = Number(params.teamFilterUserId);
+      if (!pick) return [];
+      if (isSuperAdmin || pick === managerId) return [pick];
+      const tree = new Set([
+        managerId,
+        ...(await this.dataScopeService.getAllReportIds(managerId)),
+      ]);
+      return tree.has(pick) ? [pick] : [];
+    }
+
+    if (mode === "direct") {
+      return this.dataScopeService.getDirectReportIds(managerId);
+    }
+
+    // entire | all — full reporting tree (reportees only)
+    if (isSuperAdmin && (mode === "all" || mode === "entire")) {
+      if (mode === "all") {
+        const rows = await this.userRepo.find({
+          where: { is_archived: false, isActive: true },
+          select: ["id"],
+        });
+        return rows.map((u) => Number(u.id)).filter((id) => id > 0);
+      }
+    }
+
+    return this.dataScopeService.getAllReportIds(managerId);
+  }
+
+  /**
+   * Manager dashboard: reportee activity summary + paginated timesheet listing.
+   */
+  async dashboard(params: {
+    managerId: number;
+    startDate?: string;
+    endDate?: string;
+    teamFilter?: string | null;
+    teamFilterUserId?: string | number | null;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{
+    filters: {
+      start_date: string | null;
+      end_date: string | null;
+      team_filter: string;
+      team_filter_user_id: number | null;
+      reportee_count: number;
+    };
+    totals: {
+      duration_seconds: number;
+      entry_count: number;
+      reportee_count_with_logs: number;
+    };
+    by_reportee: Array<{
+      user_id: number;
+      full_name: string;
+      email: string | null;
+      entry_count: number;
+      duration_seconds: number;
+    }>;
+    data: WorkLog[];
+    pagination: {
+      page: number;
+      pageSize: number;
+      total: number;
+      totalPages: number;
+    };
+  }> {
+    const managerId = Number(params.managerId);
+    if (!managerId) {
+      throw new BadRequestException("Authenticated user required");
+    }
+
+    const userIds = await this.resolveDashboardUserIds({
+      managerId,
+      teamFilter: params.teamFilter,
+      teamFilterUserId: params.teamFilterUserId,
+    });
+
+    const page = Math.max(1, Number(params.page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(params.pageSize) || 25));
+    const teamFilter = String(params.teamFilter || "entire")
+      .trim()
+      .toLowerCase();
+    const pickedUserId = Number(params.teamFilterUserId) || null;
+
+    if (!userIds.length) {
+      return {
+        filters: {
+          start_date: params.startDate || null,
+          end_date: params.endDate || null,
+          team_filter: teamFilter,
+          team_filter_user_id: pickedUserId,
+          reportee_count: 0,
+        },
+        totals: {
+          duration_seconds: 0,
+          entry_count: 0,
+          reportee_count_with_logs: 0,
+        },
+        by_reportee: [],
+        data: [],
+        pagination: { page, pageSize, total: 0, totalPages: 1 },
+      };
+    }
+
+    const qb = this.workLogRepo
+      .createQueryBuilder("log")
+      .leftJoinAndSelect("log.task", "task")
+      .leftJoinAndSelect("log.user", "user")
+      .where("log.is_archived = false")
+      .andWhere("log.user_id IN (:...userIds)", { userIds });
+
+    if (params.startDate) {
+      qb.andWhere("log.started_at >= :startDate", {
+        startDate: new Date(params.startDate),
+      });
+    }
+    const end = this.inclusiveEndDate(params.endDate);
+    if (end) {
+      qb.andWhere("log.started_at <= :endDate", { endDate: end });
+    }
+
+    const search = String(params.search || "").trim();
+    if (search) {
+      qb.andWhere(
+        `(LOWER(COALESCE(log.description, '')) LIKE :q
+          OR LOWER(COALESCE(task.title, '')) LIKE :q
+          OR LOWER(COALESCE(user.first_name, '')) LIKE :q
+          OR LOWER(COALESCE(user.last_name, '')) LIKE :q
+          OR LOWER(COALESCE(user.email, '')) LIKE :q
+          OR CAST(log.id AS TEXT) LIKE :q)`,
+        { q: `%${search.toLowerCase()}%` },
+      );
+    }
+
+    const totalsRaw = await qb
+      .clone()
+      .select("COUNT(log.id)", "entry_count")
+      .addSelect("COALESCE(SUM(log.duration_seconds), 0)", "duration_seconds")
+      .addSelect("COUNT(DISTINCT log.user_id)", "reportee_count")
+      .getRawOne<{
+        entry_count: string;
+        duration_seconds: string;
+        reportee_count: string;
+      }>();
+
+    const byQb = this.workLogRepo
+      .createQueryBuilder("log")
+      .leftJoin("log.user", "user")
+      .leftJoin("log.task", "task")
+      .select("log.user_id", "user_id")
+      .addSelect("COUNT(log.id)", "entry_count")
+      .addSelect("COALESCE(SUM(log.duration_seconds), 0)", "duration_seconds")
+      .addSelect("MAX(user.first_name)", "first_name")
+      .addSelect("MAX(user.last_name)", "last_name")
+      .addSelect("MAX(user.email)", "email")
+      .where("log.is_archived = false")
+      .andWhere("log.user_id IN (:...userIds)", { userIds });
+
+    if (params.startDate) {
+      byQb.andWhere("log.started_at >= :startDate", {
+        startDate: new Date(params.startDate),
+      });
+    }
+    if (end) {
+      byQb.andWhere("log.started_at <= :endDate", { endDate: end });
+    }
+    if (search) {
+      byQb.andWhere(
+        `(LOWER(COALESCE(log.description, '')) LIKE :q
+          OR LOWER(COALESCE(task.title, '')) LIKE :q
+          OR LOWER(COALESCE(user.first_name, '')) LIKE :q
+          OR LOWER(COALESCE(user.last_name, '')) LIKE :q
+          OR LOWER(COALESCE(user.email, '')) LIKE :q
+          OR CAST(log.id AS TEXT) LIKE :q)`,
+        { q: `%${search.toLowerCase()}%` },
+      );
+    }
+
+    const byRows = await byQb
+      .groupBy("log.user_id")
+      .orderBy("duration_seconds", "DESC")
+      .getRawMany<{
+        user_id: string;
+        entry_count: string;
+        duration_seconds: string;
+        first_name: string | null;
+        last_name: string | null;
+        email: string | null;
+      }>();
+
+    const total = Number(totalsRaw?.entry_count || 0);
+    const data = await qb
+      .orderBy("log.started_at", "DESC")
+      .addOrderBy("log.id", "DESC")
+      .skip((page - 1) * pageSize)
+      .take(pageSize)
+      .getMany();
+
+    return {
+      filters: {
+        start_date: params.startDate || null,
+        end_date: params.endDate || null,
+        team_filter: teamFilter,
+        team_filter_user_id: pickedUserId,
+        reportee_count: userIds.length,
+      },
+      totals: {
+        duration_seconds: Number(totalsRaw?.duration_seconds || 0),
+        entry_count: total,
+        reportee_count_with_logs: Number(totalsRaw?.reportee_count || 0),
+      },
+      by_reportee: byRows.map((r) => ({
+        user_id: Number(r.user_id),
+        full_name: this.formatUserName({
+          id: Number(r.user_id),
+          first_name: r.first_name,
+          last_name: r.last_name,
+          email: r.email,
+        }),
+        email: r.email || null,
+        entry_count: Number(r.entry_count || 0),
+        duration_seconds: Number(r.duration_seconds || 0),
+      })),
+      data,
+      pagination: {
+        page,
+        pageSize,
+        total,
+        totalPages: Math.ceil(total / pageSize) || 1,
       },
     };
   }

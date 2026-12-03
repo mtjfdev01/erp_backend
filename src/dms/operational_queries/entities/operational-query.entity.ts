@@ -58,8 +58,9 @@ export class OperationalQuery extends BaseEntity {
   @Column({ type: "varchar", length: 255 })
   title: string;
 
-  @Column({ type: "text" })
-  reason: string;
+  /** Optional for automated informative notices (system fills a summary when useful). */
+  @Column({ type: "text", nullable: true, default: null })
+  reason: string | null;
 
   /** Requested change fields (e.g. { status, removal_date }). */
   @Column({ type: "jsonb", default: {} })

@@ -5,11 +5,12 @@ import { TimesheetsService } from "./timesheets.service";
 import { TimesheetsController } from "./timesheets.controller";
 import { WorkLog } from "./entities/work-log.entity";
 import { Task } from "../tasks/entities/task.entity";
+import { User } from "../users/user.entity";
 import { PermissionsModule } from "../permissions";
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([WorkLog, Task]),
+    TypeOrmModule.forFeature([WorkLog, Task, User]),
     JwtModule.register({
       secret: process.env.JWT_SECRET || "your-secret-key",
       signOptions: { expiresIn: "24h" },

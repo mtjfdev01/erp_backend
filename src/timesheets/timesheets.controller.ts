@@ -84,6 +84,49 @@ export class TimesheetsController {
     }
   }
 
+  /**
+   * Manager dashboard — reportee activity + listing.
+   * Must be registered before :id.
+   */
+  @Get("dashboard")
+  @RequiredPermissions([...TIMESHEETS_LIST_GUARD])
+  async dashboard(
+    @Query("start_date") startDate: string,
+    @Query("end_date") endDate: string,
+    @Query("team_filter") teamFilter: string,
+    @Query("team_filter_user_id") teamFilterUserId: string,
+    @Query("search") search: string,
+    @Query("page") page: string,
+    @Query("pageSize") pageSize: string,
+    @Request() req: any,
+    @Res() res: Response,
+  ) {
+    try {
+      const data = await this.timesheetsService.dashboard({
+        managerId: req.user?.id,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+        teamFilter: teamFilter || "entire",
+        teamFilterUserId: teamFilterUserId || undefined,
+        search: search || undefined,
+        page: page ? Number(page) : 1,
+        pageSize: pageSize ? Number(pageSize) : 25,
+      });
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        message: "Timesheets dashboard retrieved successfully",
+        data,
+      });
+    } catch (error: any) {
+      const status = error?.status || HttpStatus.BAD_REQUEST;
+      return res.status(status).json({
+        success: false,
+        message: error?.message || "Failed to load timesheets dashboard",
+        data: null,
+      });
+    }
+  }
+
   @Get()
   @RequiredPermissions([...TIMESHEETS_LIST_GUARD])
   async list(
