@@ -1,4 +1,11 @@
-export type DataScopeType = "self" | "team" | "department" | "org";
+/** Module data-access ceiling from permissions JSON. */
+export type DataScopeType =
+  | "self"
+  | "team_direct" // self + direct reports only
+  | "team" // self + all reportees (direct + indirect) — legacy key, same as team_all
+  | "team_all" // self + all reportees (direct + indirect)
+  | "department"
+  | "org";
 
 /** List filter modes — narrows within the resolved data-access ceiling. */
 export type TeamFilterMode = "all" | "me" | "direct" | "entire" | "user";

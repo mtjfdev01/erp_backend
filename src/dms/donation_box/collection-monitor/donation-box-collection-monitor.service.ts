@@ -22,6 +22,8 @@ export interface CollectionMonitorBoxItem {
   three_month_avg: number;
   change_pct: number | null;
   status: "normal" | "flagged" | "overdue";
+  /** Donation box operational status (active/inactive/…) — distinct from monitor status */
+  box_status?: string | null;
   last_6_months: Array<{
     month: string;
     amount: number;
@@ -729,6 +731,8 @@ export class DonationBoxCollectionMonitorService {
         three_month_avg: threeMonthAvg,
         change_pct: changePct,
         status,
+        /** Donation box operational status (active/inactive/…) — not monitor status */
+        box_status: box.status || null,
         last_6_months: last6Months,
         collection_log: collectionLog.length > 0 ? collectionLog : [
           {

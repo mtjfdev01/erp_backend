@@ -1,4 +1,4 @@
-import { Module } from "@nestjs/common";
+import { Module, forwardRef } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 import { DonationsService } from "./donations.service";
 import { DonationsController } from "./donations.controller";
@@ -43,6 +43,7 @@ import { ReceiptIntakeController } from "./receipt_intake/receipt-intake.control
 import { ReceiptIntakeService } from "./receipt_intake/receipt-intake.service";
 import { ReceiptAiExtractionService } from "./receipt_intake/receipt-ai-extraction.service";
 import { ReceiptIntakeApiKeyGuard } from "./receipt_intake/receipt-intake-api-key.guard";
+import { OperationalQueriesModule } from "../dms/operational_queries/operational-queries.module";
 
 @Module({
   imports: [
@@ -50,6 +51,7 @@ import { ReceiptIntakeApiKeyGuard } from "./receipt_intake/receipt-intake-api-ke
     RecurringDonationsStripeModule,
     TasksModule,
     ManualRecurringModule,
+    forwardRef(() => OperationalQueriesModule),
     TypeOrmModule.forFeature([
       Donation,
       DonationAttachment,

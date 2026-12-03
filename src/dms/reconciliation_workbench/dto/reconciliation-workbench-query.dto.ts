@@ -3,8 +3,14 @@ import { Type } from "class-transformer";
 
 export class ReconciliationWorkbenchQueryDto {
   @IsOptional()
-  @IsIn(["all", "offline", "donation_box", "recurring", "in_kind"])
-  tab?: "all" | "offline" | "donation_box" | "recurring" | "in_kind" = "all";
+  @IsIn(["all", "offline", "online", "donation_box", "recurring", "in_kind"])
+  tab?:
+    | "all"
+    | "offline"
+    | "online"
+    | "donation_box"
+    | "recurring"
+    | "in_kind" = "all";
 
   @IsOptional()
   @IsIn(["installments", "subscriptions"])

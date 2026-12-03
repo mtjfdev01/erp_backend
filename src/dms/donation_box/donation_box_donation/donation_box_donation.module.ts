@@ -1,7 +1,6 @@
-import { Module } from "@nestjs/common";
+import { Module, forwardRef } from "@nestjs/common";
 import { DonationBoxDonationService } from "./donation_box_donation.service";
 import { DonationBoxDonationController } from "./donation_box_donation.controller";
-import { DonationBoxModule } from "../donation-box.module";
 import { DonationBoxDonation } from "./entities/donation_box_donation.entity";
 import { DonationBox } from "../entities/donation-box.entity";
 import { User } from "../../../users/user.entity";
@@ -11,6 +10,7 @@ import { PermissionsModule } from "src/permissions";
 import { DashboardModule } from "../../../dashboard/dashboard.module";
 import { DonationBoxDonationAuditModule } from "./audit/donation-box-donation-audit.module";
 import { City } from "../../geographic/cities/entities/city.entity";
+import { OperationalQueriesModule } from "../../operational_queries/operational-queries.module";
 
 @Module({
   imports: [
@@ -22,6 +22,7 @@ import { City } from "../../geographic/cities/entities/city.entity";
     }),
     PermissionsModule,
     DashboardModule,
+    forwardRef(() => OperationalQueriesModule),
   ],
   controllers: [DonationBoxDonationController],
   providers: [DonationBoxDonationService],

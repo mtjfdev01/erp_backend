@@ -129,6 +129,7 @@ export class ReconciliationWorkbenchService {
     const allPendingItems: NormalizedWorkbenchItem[] = [];
 
     const shouldLoadOffline = tab === "all" || tab === "offline";
+    const shouldLoadOnline = tab === "all" || tab === "online";
     const shouldLoadBox = tab === "all" || tab === "donation_box";
     const shouldLoadRecurring = tab === "all" || tab === "recurring";
     const shouldLoadInKind = tab === "all" || tab === "in_kind";
@@ -136,6 +137,15 @@ export class ReconciliationWorkbenchService {
     if (shouldLoadOffline) {
       const offlineItems = await this.fetchOfflineDonations(search, query.start_date, query.end_date);
       allPendingItems.push(...offlineItems);
+    }
+
+    if (shouldLoadOnline) {
+      const onlineItems = await this.fetchOnlineDonations(
+        search,
+        query.start_date,
+        query.end_date,
+      );
+      allPendingItems.push(...onlineItems);
     }
 
     if (shouldLoadBox) {
@@ -399,6 +409,90 @@ export class ReconciliationWorkbenchService {
     return full || user.email || "—";
   }
 
+  private mapDonationWorkbenchItem(
+    r: Donation,
+    type: "offline" | "online",
+  ): NormalizedWorkbenchItem {
+    const donorName = r.donor?.name || "Anonymous Donor";
+    const donorPhone = r.donor?.phone || "";
+    const donorEmail = r.donor?.email || "";
+    const contact = [donorPhone, donorEmail].filter(Boolean).join(" • ") || "—";
+    const ageDays = this.calculateAgeDays(r.created_at);
+    const createdByName = this.formatUserName(r.created_by);
+
+    const attachments: NormalizedWorkbenchItem["attachments"] = [];
+    if (r.attachments && r.attachments.length > 0) {
+      for (const a of r.attachments) {
+        if (a.file_url) {
+          attachments.push({
+            id: a.id,
+            url: a.file_url,
+            name: a.file_name || a.description || "Slip Attachment",
+            type: a.file_type || "document",
+          });
+        }
+      }
+    }
+
+    const bankRef = [
+      r.bank_name || r.bank,
+      r.cheque_number
+        ? `Cheque: ${r.cheque_number}`
+        : r.orderId
+          ? `Ref: ${r.orderId}`
+          : r.tran_seq_no
+            ? `Seq: ${r.tran_seq_no}`
+            : null,
+    ]
+      .filter(Boolean)
+      .join(" - ") ||
+      (type === "online" ? "Online Reference" : "Offline Reference");
+
+    return {
+      id: r.id,
+      type,
+      reference: `DN-${r.id}`,
+      logged_at: r.created_at
+        ? new Date(r.created_at).toISOString().split("T")[0]
+        : "",
+      created_at: r.created_at,
+      donor_id: r.donor_id || r.donor?.id || null,
+      donor_name: donorName,
+      donor_contact: contact,
+      donor_phone: donorPhone,
+      donor_email: donorEmail,
+      amount: Number(r.amount) || 0,
+      currency: r.currency || "PKR",
+      context_info: r.donation_method
+        ? r.donation_method.toUpperCase()
+        : type === "online"
+          ? "Online Donation"
+          : "Offline Donation",
+      bank_reference: bankRef,
+      created_by_name: createdByName,
+      attachments,
+      has_attachment: attachments.length > 0,
+      status: r.status || "pending",
+      age_days: ageDays,
+      raw_data: {
+        id: r.id,
+        reference: `DN-${r.id}`,
+        amount: r.amount,
+        currency: r.currency || "PKR",
+        donation_method: r.donation_method,
+        donation_source: r.donation_source,
+        bank_name: r.bank_name || r.bank,
+        cheque_number: r.cheque_number,
+        orderId: r.orderId,
+        note: r.note,
+        notes: r.note,
+        status: r.status,
+        created_by_name: createdByName,
+        created_at: r.created_at,
+      },
+    };
+  }
+
   /**
    * Fetch Pending Offline Donations
    */
@@ -432,74 +526,43 @@ export class ReconciliationWorkbenchService {
     }
 
     const rows = await qb.getMany();
+    return rows.map((r) => this.mapDonationWorkbenchItem(r, "offline"));
+  }
 
-    return rows.map((r) => {
-      const donorName = r.donor?.name || "Anonymous Donor";
-      const donorPhone = r.donor?.phone || "";
-      const donorEmail = r.donor?.email || "";
-      const contact = [donorPhone, donorEmail].filter(Boolean).join(" • ") || "—";
-      const ageDays = this.calculateAgeDays(r.created_at);
-      const createdByName = this.formatUserName(r.created_by);
+  /**
+   * Fetch Pending Online Donations (donation_source = website)
+   */
+  private async fetchOnlineDonations(
+    search?: string,
+    startDate?: string,
+    endDate?: string,
+  ): Promise<NormalizedWorkbenchItem[]> {
+    const qb = this.donationRepo
+      .createQueryBuilder("d")
+      .leftJoinAndSelect("d.donor", "donor")
+      .leftJoinAndSelect("d.attachments", "att")
+      .leftJoinAndSelect("d.created_by", "creator")
+      .where("LOWER(COALESCE(d.status, '')) = :st", { st: "pending" })
+      .andWhere("(d.is_archived IS FALSE OR d.is_archived IS NULL)")
+      .andWhere("LOWER(COALESCE(d.donation_source, '')) = 'website'")
+      .andWhere("COALESCE(d.donation_method, '') != 'in_kind'");
 
-      const attachments: NormalizedWorkbenchItem["attachments"] = [];
-      if (r.attachments && r.attachments.length > 0) {
-        for (const a of r.attachments) {
-          if (a.file_url) {
-            attachments.push({
-              id: a.id,
-              url: a.file_url,
-              name: a.file_name || a.description || "Slip Attachment",
-              type: a.file_type || "document",
-            });
-          }
-        }
-      }
+    if (startDate) {
+      qb.andWhere("d.created_at >= :start", { start: startDate });
+    }
+    if (endDate) {
+      qb.andWhere("d.created_at <= :end", { end: `${endDate} 23:59:59` });
+    }
 
-      const bankRef = [
-        r.bank_name || r.bank,
-        r.cheque_number ? `Cheque: ${r.cheque_number}` : r.orderId ? `Ref: ${r.orderId}` : r.tran_seq_no ? `Seq: ${r.tran_seq_no}` : null,
-      ]
-        .filter(Boolean)
-        .join(" - ") || "Offline Reference";
+    if (search) {
+      qb.andWhere(
+        "(donor.name ILIKE :s OR donor.phone ILIKE :s OR donor.email ILIKE :s OR d.cheque_number ILIKE :s OR d.orderId ILIKE :s OR CAST(d.id AS TEXT) ILIKE :s)",
+        { s: `%${search}%` },
+      );
+    }
 
-      return {
-        id: r.id,
-        type: "offline",
-        reference: `DN-${r.id}`,
-        logged_at: r.created_at ? new Date(r.created_at).toISOString().split("T")[0] : "",
-        created_at: r.created_at,
-        donor_id: r.donor_id || r.donor?.id || null,
-        donor_name: donorName,
-        donor_contact: contact,
-        donor_phone: donorPhone,
-        donor_email: donorEmail,
-        amount: Number(r.amount) || 0,
-        currency: r.currency || "PKR",
-        context_info: r.donation_method ? r.donation_method.toUpperCase() : "Offline Donation",
-        bank_reference: bankRef,
-        created_by_name: createdByName,
-        attachments,
-        has_attachment: attachments.length > 0,
-        status: r.status || "pending",
-        age_days: ageDays,
-        raw_data: {
-          id: r.id,
-          reference: `DN-${r.id}`,
-          amount: r.amount,
-          currency: r.currency || "PKR",
-          donation_method: r.donation_method,
-          donation_source: r.donation_source,
-          bank_name: r.bank_name || r.bank,
-          cheque_number: r.cheque_number,
-          orderId: r.orderId,
-          note: r.note,
-          notes: r.note,
-          status: r.status,
-          created_by_name: createdByName,
-          created_at: r.created_at,
-        },
-      };
-    });
+    const rows = await qb.getMany();
+    return rows.map((r) => this.mapDonationWorkbenchItem(r, "online"));
   }
 
   /**

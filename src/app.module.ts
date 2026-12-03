@@ -29,6 +29,7 @@ import { areCronJobsEnabled } from "./crons/cron-env";
 import { QrCodeModule } from "./qr_code/qr_code.module";
 import { DashboardModule } from "./dashboard/dashboard.module";
 import { TasksModule } from "./tasks/tasks.module";
+import { TimesheetsModule } from "./timesheets/timesheets.module";
 import { ComplaintsModule } from "./complaints/complaints.module";
 import { ProgressTrackingModule } from "./progress_tracking/progress-tracking.module";
 import { NewDashboardModule } from "./new_dashboard/new_dashboard.module";
@@ -96,6 +97,7 @@ import { PreventHardDeleteBootstrap } from "./database/prevent-hard-delete.boots
     QrCodeModule,
     DashboardModule,
     TasksModule,
+    TimesheetsModule,
     ComplaintsModule,
     ProgressTrackingModule,
     NewDashboardModule,

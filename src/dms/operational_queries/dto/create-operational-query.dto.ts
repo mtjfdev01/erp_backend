@@ -5,7 +5,6 @@ import {
   IsOptional,
   IsString,
   MaxLength,
-  MinLength,
 } from "class-validator";
 
 export class CreateOperationalQueryDto {
@@ -22,13 +21,15 @@ export class CreateOperationalQueryDto {
   @MaxLength(80)
   action: string;
 
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  @MinLength(3)
-  reason: string;
+  @MaxLength(4000)
+  reason?: string;
 
+  /** Optional — when omitted, workflow routes to the requester's manager. */
+  @IsOptional()
   @IsInt()
-  approver_id: number;
+  approver_id?: number;
 
   @IsObject()
   payload: Record<string, unknown>;

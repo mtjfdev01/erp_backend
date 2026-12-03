@@ -1,5 +1,5 @@
 import { CsrPoc } from "../organizations/entities/csr-poc.entity";
-import { Module } from "@nestjs/common";
+import { Module, forwardRef } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 import { JwtModule } from "@nestjs/jwt";
 import { DonationBoxService } from "./donation-box.service";
@@ -37,7 +37,7 @@ import { DonationBoxCollectionMonitorService } from "./collection-monitor/donati
       signOptions: { expiresIn: "24h" },
     }),
     PermissionsModule,
-    DonationBoxDonationModule,
+    forwardRef(() => DonationBoxDonationModule),
   ],
   controllers: [
     DonationBoxController,

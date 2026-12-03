@@ -207,4 +207,51 @@ export class PermissionsService {
       throw error;
     }
   }
+
+  /**
+   * Active user IDs that have a nested boolean permission path
+   * (e.g. fund_raising.donation_box_donations.reconciler), or super_admin.
+   */
+  async findUserIdsWithPermission(
+    permissionPath: string[] | string,
+  ): Promise<number[]> {
+    try {
+      const pathArray =
+        typeof permissionPath === "string"
+          ? permissionPath.split(".").filter(Boolean)
+          : (permissionPath || []).filter(Boolean);
+      if (!pathArray.length) return [];
+
+      const jsonbPath = `{${pathArray.join(",")}}`;
+      const rows: Array<{ user_id: number }> =
+        await this.permissionsRepository.query(
+          `
+          SELECT up.user_id
+          FROM user_permissions up
+          INNER JOIN users u ON u.id = up.user_id
+          WHERE COALESCE(u.is_archived, false) = false
+            AND COALESCE(u."isActive", true) = true
+            AND (
+              (up.permissions #>> $1) = 'true'
+              OR (up.permissions->>'super_admin') = 'true'
+            )
+          `,
+          [jsonbPath],
+        );
+
+      return Array.from(
+        new Set(
+          (rows || [])
+            .map((r) => Number(r.user_id))
+            .filter((id) => Number.isInteger(id) && id > 0),
+        ),
+      );
+    } catch (error) {
+      this.logger.error(
+        `Error finding users with permission ${permissionPath}:`,
+        error.stack,
+      );
+      return [];
+    }
+  }
 }

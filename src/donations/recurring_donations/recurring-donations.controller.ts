@@ -494,7 +494,12 @@ export class RecurringDonationsController {
     @Res() res: Response,
   ) {
     try {
-      await this.ledgerService.assertStaffCanAccessSubscription(user, +id);
+      // `:id` may be subscription OR installment — keep both attachment targets.
+      const subscription =
+        await this.ledgerService.assertStaffCanAccessRecurringDonationId(
+          user,
+          +id,
+        );
       if (!file) {
         throw new BadRequestException("File is required");
       }
@@ -538,7 +543,7 @@ export class RecurringDonationsController {
       const installmentIds = parseIds(installmentIdsRaw);
       if (installmentIds.length) {
         const result = await this.ledgerService.addAttachmentToInstallments(
-          +id,
+          subscription.id,
           installmentIds,
           dto,
           user,
@@ -550,6 +555,7 @@ export class RecurringDonationsController {
         });
       }
 
+      // Attach to this exact row (subscription or installment) — does not move/delete others.
       const result = await this.ledgerService.addAttachment(+id, dto, user);
       return res.status(HttpStatus.OK).json({
         success: true,
@@ -576,7 +582,7 @@ export class RecurringDonationsController {
     @Res() res: Response,
   ) {
     try {
-      await this.ledgerService.assertStaffCanAccessSubscription(
+      await this.ledgerService.assertStaffCanAccessRecurringDonationId(
         req?.user ?? null,
         +id,
       );

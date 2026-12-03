@@ -2,9 +2,11 @@ import {
   BadRequestException,
   ForbiddenException,
   HttpException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
+  forwardRef,
 } from "@nestjs/common";
 import { CreateDonationDto } from "./dto/create-donation.dto";
 import { UpdateDonationDto } from "./dto/update-donation.dto";
@@ -92,6 +94,7 @@ import {
   ManualRecurringFrequency,
   PledgeMode,
 } from "../dms/manual_recurring/utils/manual-recurring.constants";
+import { OperationalQueriesService } from "../dms/operational_queries/operational-queries.service";
 
 type DonationUtmAttribution = {
   utm_source: string | null;
@@ -162,6 +165,8 @@ export class DonationsService {
     private readonly geographicScopeService: GeographicScopeService,
     private readonly manualRecurringService: ManualRecurringService,
     private readonly permissionsService: PermissionsService,
+    @Inject(forwardRef(() => OperationalQueriesService))
+    private readonly operationalQueriesService: OperationalQueriesService,
   ) {}
 
   private async resolveCsrPocForDonation(
@@ -3562,6 +3567,29 @@ export class DonationsService {
           donor,
           user,
         );
+
+        // Informative OQ → managers (view record) + channel reconcilers (workbench)
+        try {
+          const actorId = this.donationAuditUserId(user);
+          const actorName = user
+            ? `${user.first_name || ""} ${user.last_name || ""}`.trim() ||
+              user.email ||
+              null
+            : null;
+          await this.operationalQueriesService.notifyDonationLogged({
+            donation: {
+              ...(savedDonation as any),
+              donor: donor || (savedDonation as any)?.donor || null,
+            },
+            actorId,
+            actorName,
+          });
+        } catch (oqErr: any) {
+          console.warn(
+            "Donation logged operational notice failed:",
+            oqErr?.message || oqErr,
+          );
+        }
       }
 
       const donationId = savedDonation.id;
