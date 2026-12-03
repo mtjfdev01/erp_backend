@@ -45,12 +45,21 @@ async function bootstrap() {
     "https://chattask.up.railway.app",
     "https://mtjf-erp-backend.up.railway.app",
     "https://chat-task-gamma.vercel.app",
+    // Extra origins from env (comma-separated), e.g. custom preview hosts
+    ...String(process.env.CORS_ALLOWED_ORIGINS || "")
+      .split(",")
+      .map((o) => o.trim())
+      .filter(Boolean),
   ];
 
   // Normalize origin for comparison (remove trailing slash, convert to lowercase)
   const normalizeOrigin = (origin: string): string => {
     return origin.toLowerCase().replace(/\/$/, "");
   };
+
+  /** Production + Vercel preview deployments for the ERP FE app. */
+  const isMtjfErpVercelOrigin = (origin: string): boolean =>
+    /^https:\/\/mtjf-erp(-[a-z0-9-]+)?\.vercel\.app$/i.test(origin);
 
   // Stripe + Resend webhooks need raw body for signature verification; all other routes use JSON.
   // Never run json/urlencoded parsers on multipart — they can consume the stream and break Multer uploads.
@@ -105,7 +114,8 @@ async function bootstrap() {
       // Check if normalized origin matches any allowed origin (normalized)
       const normalizedAllowedOrigins = allowedOrigins.map(normalizeOrigin);
       const isAllowedOrigin =
-        normalizedAllowedOrigins.includes(normalizedOrigin);
+        normalizedAllowedOrigins.includes(normalizedOrigin) ||
+        isMtjfErpVercelOrigin(normalizedOrigin);
 
       if (isAllowedOrigin) {
         console.log(

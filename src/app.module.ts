@@ -44,6 +44,7 @@ import { ExternalModule } from "./external/external.module";
 import { ChatModule } from "./chat/chat.module";
 import { ApiKeysModule } from "./api-keys/api-keys.module";
 import { PreventHardDeleteBootstrap } from "./database/prevent-hard-delete.bootstrap";
+import { TasksChatColumnsBootstrap } from "./database/tasks-chat-columns.bootstrap";
 
 @Module({
   imports: [
@@ -112,6 +113,10 @@ import { PreventHardDeleteBootstrap } from "./database/prevent-hard-delete.boots
     ApiKeysModule,
   ],
   controllers: [AppController],
-  providers: [AppService, PreventHardDeleteBootstrap],
+  providers: [
+    AppService,
+    PreventHardDeleteBootstrap,
+    TasksChatColumnsBootstrap,
+  ],
 })
 export class AppModule {}
