@@ -1645,6 +1645,8 @@ export class TasksService implements OnModuleInit {
         mov_items: movItemsFromDto.length > 0 ? movItemsFromDto : null,
         source: dto.source || null,
         source_id: dto.source_id != null ? Number(dto.source_id) : null,
+        source_chat_id: dto.source_chat_id || null,
+        source_message_id: dto.source_message_id || null,
       });
 
       delete (task as any).activities;
@@ -4449,7 +4451,7 @@ export class TasksService implements OnModuleInit {
       }
 
       // Determine final MOV items (use dto.mov_items if provided, else existing)
-      let finalMovItems = Array.isArray(dto.mov_items) && dto.mov_items.length > 0
+      let finalMovItems = Array.isArray(dto.mov_items)
         ? dto.mov_items
         : task.mov_items;
       const assignedUserIds = new Set(
@@ -4464,7 +4466,9 @@ export class TasksService implements OnModuleInit {
               Number.isInteger(Number(item.mov_index)) &&
               (item.user_id == null || assignedUserIds.has(Number(item.user_id))),
           )
-        : task.mov_assignments;
+        : dto.mov_items !== undefined && dto.mov_items.length === 0
+          ? []
+          : task.mov_assignments;
 
       // Determine final description: only the actual task description, no MOV items
       let finalDescription = task.description;
@@ -4473,7 +4477,10 @@ export class TasksService implements OnModuleInit {
       }
 
       // Backward compatibility: if we don't have mov_items but do have MOV checklist in description, extract it
-      if (!Array.isArray(finalMovItems) || finalMovItems.length === 0) {
+      if (
+        dto.mov_items === undefined &&
+        (!Array.isArray(finalMovItems) || finalMovItems.length === 0)
+      ) {
         const movHeader = "[MOV CHECKLIST]";
         const movStartIndex = finalDescription.indexOf(movHeader);
         if (movStartIndex !== -1) {
@@ -4583,7 +4590,9 @@ export class TasksService implements OnModuleInit {
         updated_by_id: currentUser?.id ?? task.updated_by_id,
         mov_items: Array.isArray(finalMovItems) && finalMovItems.length > 0
           ? finalMovItems
-          : task.mov_items,
+          : dto.mov_items !== undefined
+            ? null
+            : task.mov_items,
         mov_assignments: movAssignments,
       });
       delete (task as any).activities;

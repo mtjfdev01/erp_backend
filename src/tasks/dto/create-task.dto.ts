@@ -146,4 +146,12 @@ export class CreateTaskDto {
 
   @IsOptional()
   source_id?: number;
+
+  @IsOptional()
+  @IsString()
+  source_chat_id?: string;
+
+  @IsOptional()
+  @IsString()
+  source_message_id?: string;
 }

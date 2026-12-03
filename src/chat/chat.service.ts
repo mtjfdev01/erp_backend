@@ -1,4 +1,13 @@
-import { Injectable, Logger, OnModuleInit, ForbiddenException, Inject, forwardRef } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleInit,
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+  Inject,
+  forwardRef,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ChatMessageEntity } from './entities/chat-message.entity';
@@ -552,6 +561,33 @@ export class ChatService implements OnModuleInit {
     // Reverse to chronological order (oldest to newest)
     messages.reverse();
     return messages.map((m) => this.mapMessage(m));
+  }
+
+  async linkMessageToTask(
+    messageId: string,
+    taskId: string,
+    userId: string,
+  ): Promise<any> {
+    if (!taskId.trim()) {
+      throw new BadRequestException('Task ID is required');
+    }
+    if (!userId || userId === '-1') {
+      throw new ForbiddenException('Authentication is required');
+    }
+
+    const message = await this.messageRepo.findOne({ where: { id: messageId } });
+    if (!message) {
+      throw new NotFoundException('Message not found');
+    }
+
+    const conversation = await this.conversationRepo.findOne({ where: { id: message.chat_id } });
+    const participantIds = conversation?.participant_ids?.map(String) || [];
+    if (!conversation || (participantIds.length > 0 && !participantIds.includes(String(userId)))) {
+      throw new ForbiddenException('You are not a participant in this conversation');
+    }
+
+    message.linked_task_id = taskId;
+    return this.mapMessage(await this.messageRepo.save(message));
   }
 
   async saveMessage(dto: CreateChatMessageDto, user?: any): Promise<any> {

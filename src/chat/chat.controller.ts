@@ -375,6 +375,25 @@ export class ChatController {
     }
   }
 
+  @Patch('messages/:id/task-link')
+  async linkMessageToTask(
+    @Param('id') id: string,
+    @Body() body: { taskId: string },
+    @Req() req: any,
+    @Res() res: Response
+  ) {
+    try {
+      const userId = req?.user?.id ? String(req.user.id) : '';
+      const result = await this.chatService.linkMessageToTask(id, String(body?.taskId || ''), userId);
+      return res.status(HttpStatus.OK).json({ success: true, data: result });
+    } catch (err: any) {
+      return res.status(HttpStatus.BAD_REQUEST).json({
+        success: false,
+        message: err?.message || 'Failed to link message to task',
+      });
+    }
+  }
+
   @Post('conversations/:id/read')
   async markConversationRead(
     @Param('id') id: string,
