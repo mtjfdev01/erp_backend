@@ -57,6 +57,16 @@ export class Donation extends BaseEntity {
   @Column({ type: "bigint", nullable: true, default: null })
   appeal_id: number | null;
 
+  /** Peer-to-peer / crowdfunding parent campaign attribution. */
+  @Column({ type: "bigint", nullable: true, default: null })
+  @Index()
+  crowdfunding_campaign_id: number | null;
+
+  /** Peer-to-peer fundraiser page attribution (optional). */
+  @Column({ type: "bigint", nullable: true, default: null })
+  @Index()
+  crowdfunding_fundraiser_id: number | null;
+
   @Column({ type: "bigint", nullable: true, default: null })
   sub_program_id: number | null;
 

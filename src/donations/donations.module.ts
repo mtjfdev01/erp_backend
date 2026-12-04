@@ -44,6 +44,7 @@ import { ReceiptIntakeService } from "./receipt_intake/receipt-intake.service";
 import { ReceiptAiExtractionService } from "./receipt_intake/receipt-ai-extraction.service";
 import { ReceiptIntakeApiKeyGuard } from "./receipt_intake/receipt-intake-api-key.guard";
 import { OperationalQueriesModule } from "../dms/operational_queries/operational-queries.module";
+import { CrowdFundingModule } from "../dms/crowd_funding/crowd_funding.module";
 
 @Module({
   imports: [
@@ -52,6 +53,7 @@ import { OperationalQueriesModule } from "../dms/operational_queries/operational
     TasksModule,
     ManualRecurringModule,
     forwardRef(() => OperationalQueriesModule),
+    forwardRef(() => CrowdFundingModule),
     TypeOrmModule.forFeature([
       Donation,
       DonationAttachment,

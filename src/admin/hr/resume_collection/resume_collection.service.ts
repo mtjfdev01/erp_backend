@@ -40,6 +40,7 @@ interface ListOptions {
   education?: string;
   department?: Department;
   notes?: string;
+  ids?: number[];
 }
 
 
@@ -222,11 +223,11 @@ export class ResumeCollectionService {
 
 
 
-  async findAll(options: ListOptions) {
-
+  private applyListFilters(
+    query: ReturnType<Repository<ResumeCollection>["createQueryBuilder"]>,
+    options: ListOptions,
+  ) {
     const {
-      page = 1,
-      pageSize = 10,
       search = "",
       applicant_name,
       phone,
@@ -239,46 +240,31 @@ export class ResumeCollectionService {
       education,
       department,
       notes,
+      ids,
     } = options;
 
-    const skip = (page - 1) * pageSize;
+    const idList = Array.isArray(ids)
+      ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
+      : [];
 
-
-
-    const query = this.repository
-
-      .createQueryBuilder("resume")
-
-      .leftJoinAndSelect("resume.created_by", "created_by")
-
-      .where("resume.is_archived = :archived", { archived: false });
-
-
+    if (idList.length > 0) {
+      query.andWhere("resume.id IN (:...ids)", { ids: idList });
+      return;
+    }
 
     if (search?.trim()) {
-
       const term = `%${search.trim()}%`;
-
       query.andWhere(
         `(resume.applicant_name ILIKE :term OR resume.phone ILIKE :term OR resume.email ILIKE :term OR resume.cnic ILIKE :term OR resume.address ILIKE :term OR resume.city ILIKE :term OR resume.role ILIKE :term OR resume.experience ILIKE :term OR resume.education ILIKE :term OR resume.original_filename ILIKE :term OR resume.notes ILIKE :term)`,
         { term },
       );
-
     }
-
-
 
     if (applicant_name?.trim()) {
-
       query.andWhere("resume.applicant_name ILIKE :applicantName", {
-
         applicantName: `%${applicant_name.trim()}%`,
-
       });
-
     }
-
-
 
     if (phone?.trim()) {
       query.andWhere("resume.phone ILIKE :phone", {
@@ -327,55 +313,103 @@ export class ResumeCollectionService {
     }
 
     if (notes?.trim()) {
-
       query.andWhere("resume.notes ILIKE :notes", {
-
         notes: `%${notes.trim()}%`,
-
       });
-
     }
-
-
 
     if (department) {
-
       query.andWhere("resume.department = :department", { department });
-
     }
+  }
 
+  async findAll(options: ListOptions) {
+    const page = Math.max(1, Number(options.page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(options.pageSize) || 10));
+    const skip = (page - 1) * pageSize;
 
+    const query = this.repository
+      .createQueryBuilder("resume")
+      .leftJoinAndSelect("resume.created_by", "created_by")
+      .where("resume.is_archived = :archived", { archived: false });
+
+    this.applyListFilters(query, options);
 
     const [data, total] = await query
-
       .orderBy("resume.created_at", "DESC")
-
       .skip(skip)
-
       .take(pageSize)
-
       .getManyAndCount();
 
-
-
     return {
-
       data,
-
       pagination: {
-
         total,
-
         page,
-
         pageSize,
-
         totalPages: Math.ceil(total / pageSize) || 1,
-
       },
-
     };
+  }
 
+  /**
+   * Build an .xlsx of text fields only (no resume binary).
+   * When `ids` is provided, exports those rows; otherwise uses the same filters as list.
+   */
+  async exportExcel(options: ListOptions): Promise<{
+    buffer: Buffer;
+    filename: string;
+    count: number;
+  }> {
+    const query = this.repository
+      .createQueryBuilder("resume")
+      .where("resume.is_archived = :archived", { archived: false });
+
+    this.applyListFilters(query, options);
+
+    const rows = await query
+      .orderBy("resume.created_at", "DESC")
+      .take(5000)
+      .getMany();
+
+    if (!rows.length) {
+      throw new BadRequestException("No resume records found to export");
+    }
+
+    const XLSX = require("xlsx");
+    const sheetRows = rows.map((row) => ({
+      ID: row.id,
+      "Applicant Name": row.applicant_name || "",
+      Phone: row.phone || "",
+      Email: row.email || "",
+      CNIC: row.cnic || "",
+      Address: row.address || "",
+      City: row.city || "",
+      Role: row.role || "",
+      Experience: row.experience || "",
+      Education: row.education || "",
+      Department: row.department || "",
+      Notes: row.notes || "",
+      "Original Filename": row.original_filename || "",
+      "Created At": row.created_at
+        ? new Date(row.created_at).toISOString()
+        : "",
+    }));
+
+    const workbook = XLSX.utils.book_new();
+    const sheet = XLSX.utils.json_to_sheet(sheetRows);
+    XLSX.utils.book_append_sheet(workbook, sheet, "Resume Collection");
+    const buffer = XLSX.write(workbook, {
+      type: "buffer",
+      bookType: "xlsx",
+    }) as Buffer;
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    return {
+      buffer,
+      filename: `resume-collection-${stamp}.xlsx`,
+      count: rows.length,
+    };
   }
 
 

@@ -95,6 +95,7 @@ import {
   PledgeMode,
 } from "../dms/manual_recurring/utils/manual-recurring.constants";
 import { OperationalQueriesService } from "../dms/operational_queries/operational-queries.service";
+import { CrowdFundingService } from "../dms/crowd_funding/crowd_funding.service";
 
 type DonationUtmAttribution = {
   utm_source: string | null;
@@ -167,6 +168,8 @@ export class DonationsService {
     private readonly permissionsService: PermissionsService,
     @Inject(forwardRef(() => OperationalQueriesService))
     private readonly operationalQueriesService: OperationalQueriesService,
+    @Inject(forwardRef(() => CrowdFundingService))
+    private readonly crowdFundingService: CrowdFundingService,
   ) {}
 
   private async resolveCsrPocForDonation(
@@ -3391,6 +3394,18 @@ export class DonationsService {
           }
         }
 
+        const crowdfundingLink =
+          await this.crowdFundingService.assertAcceptsDonation({
+            crowdfunding_campaign_id:
+              createDonationDto.crowdfunding_campaign_id ?? null,
+            crowdfunding_fundraiser_id:
+              createDonationDto.crowdfunding_fundraiser_id ?? null,
+          });
+        createDonationDto.crowdfunding_campaign_id =
+          crowdfundingLink.crowdfunding_campaign_id ?? undefined;
+        createDonationDto.crowdfunding_fundraiser_id =
+          crowdfundingLink.crowdfunding_fundraiser_id ?? undefined;
+
         // Non-Stripe recurring uses recurring_donations ledger (created after save).
         // Stripe subscriptions are created by webhook. Skip legacy plan table.
 
@@ -3458,6 +3473,23 @@ export class DonationsService {
         await this.syncDonorLastDonationDate(savedDonation);
         if (this.isSuccessfulDonationStatus(savedDonation.status)) {
           await this.advanceDonorPipelineIfDonationCompleted(savedDonation.id);
+        }
+        if (
+          savedDonation.crowdfunding_campaign_id ||
+          savedDonation.crowdfunding_fundraiser_id
+        ) {
+          try {
+            await this.crowdFundingService.refreshRaisedTotals({
+              crowdfunding_campaign_id:
+                savedDonation.crowdfunding_campaign_id,
+              crowdfunding_fundraiser_id:
+                savedDonation.crowdfunding_fundraiser_id,
+            });
+          } catch (cfErr: any) {
+            this.logger.warn(
+              `Crowdfunding totals refresh failed for donation ${savedDonation.id}: ${cfErr?.message}`,
+            );
+          }
         }
 
         // Prepaid campaign pledge (manual_recurring_pledges) — optional
@@ -4904,6 +4936,24 @@ export class DonationsService {
         await this.afterSuccessfulDonationPayment(donationId, {
           skipThanks: channel === "offline",
         });
+      }
+
+      if (
+        updatedDonation?.crowdfunding_campaign_id ||
+        updatedDonation?.crowdfunding_fundraiser_id
+      ) {
+        try {
+          await this.crowdFundingService.refreshRaisedTotals({
+            crowdfunding_campaign_id:
+              updatedDonation.crowdfunding_campaign_id,
+            crowdfunding_fundraiser_id:
+              updatedDonation.crowdfunding_fundraiser_id,
+          });
+        } catch (cfErr: any) {
+          this.logger.warn(
+            `Crowdfunding totals refresh failed after status update for donation ${donationId}: ${cfErr?.message}`,
+          );
+        }
       }
 
       console.log(
