@@ -776,10 +776,13 @@ export class TasksService implements OnModuleInit {
       }
     }
 
-    // 4. MoV completeness check when transitioning to COMPLETED
+    // 4. MoV completeness check when transitioning to COMPLETED (multi-assignee tasks only)
     if (nextStatus === TaskStatus.COMPLETED && !options?.force_complete) {
-      const completion = this.getMovCompletionSummary(task);
-      if (completion.incompleteAssigneeCount > 0) {
+      const completion = this.getMovCompletionSummary(
+        task,
+        options?.notes || task.last_progress_notes || "",
+      );
+      if (completion.isMultiAssignee && completion.incompleteAssigneeCount > 0) {
         throw new ConflictException({
           code: "INCOMPLETE_MOV_CONFIRMATION_REQUIRED",
           message: `${completion.incompleteAssigneeCount} assignees still have incomplete MOVs.`,
@@ -2066,6 +2069,10 @@ export class TasksService implements OnModuleInit {
         ? await this.dataScopeService.getDirectReportIds(currentUser.id)
         : [];
       const qb = this.taskRepo.createQueryBuilder("task");
+      qb.andWhere(
+        "(task.project_id IS NULL OR task.project_id NOT LIKE :pendingDonationPrefix)",
+        { pendingDonationPrefix: "donation-pending:%" },
+      );
       await this.applyRoleFilters(
         qb,
         currentUser,
@@ -2547,6 +2554,10 @@ export class TasksService implements OnModuleInit {
 
       // Create a separate query builder for counts (without pagination)
       const countQb = this.taskRepo.createQueryBuilder("task");
+      countQb.andWhere(
+        "(task.project_id IS NULL OR task.project_id NOT LIKE :pendingDonationPrefix)",
+        { pendingDonationPrefix: "donation-pending:%" },
+      );
       await this.applyRoleFilters(countQb, currentUser, directReportIds);
 
       if (teamPerformance && currentUser) {
@@ -2778,6 +2789,10 @@ export class TasksService implements OnModuleInit {
   async getDashboardStats(filters: any, currentUser?: User) {
     try {
       const qb = this.taskRepo.createQueryBuilder("task");
+      qb.andWhere(
+        "(task.project_id IS NULL OR task.project_id NOT LIKE :pendingDonationPrefix)",
+        { pendingDonationPrefix: "donation-pending:%" },
+      );
       
       // Org-wide visibility is granted to:
       // 1. Role-based SUPER_ADMIN / ADMIN
@@ -3410,6 +3425,10 @@ export class TasksService implements OnModuleInit {
             ? "task.due_date"
             : "task.created_at";
       const qb = this.taskRepo.createQueryBuilder("task");
+      qb.andWhere(
+        "(task.project_id IS NULL OR task.project_id NOT LIKE :pendingDonationPrefix)",
+        { pendingDonationPrefix: "donation-pending:%" },
+      );
       
       // Org-wide visibility mirrors getDashboardStats logic above (role + perms)
       const perms = currentUser
@@ -5852,7 +5871,10 @@ export class TasksService implements OnModuleInit {
     }
     if (nextStatus !== oldStatus) {
       // MOV completion can change status implicitly, so authorize before saving progress.
-      this.assertTaskStatusChangeAllowed(task, currentUser, nextStatus);
+      this.assertTaskStatusChangeAllowed(task, currentUser, nextStatus, {
+        notes: mergedNotes,
+        force_complete: completion.allMovsCompleted,
+      });
     }
 
     task.progress = value;
@@ -5896,11 +5918,17 @@ export class TasksService implements OnModuleInit {
     hasAssignedMovs: boolean;
     allMovsCompleted: boolean;
     incompleteAssigneeCount: number;
+    isMultiAssignee: boolean;
   } {
     const movItems = Array.isArray(task.mov_items) ? task.mov_items : [];
     const assignments = Array.isArray(task.mov_assignments)
       ? task.mov_assignments.filter((item) => Number.isInteger(Number(item.mov_index)))
       : [];
+    const uniqueTaskAssignees = new Set(
+      (Array.isArray(task.assigned_user_ids) ? task.assigned_user_ids : [])
+        .map((uid) => Number(uid))
+        .filter((uid) => Number.isInteger(uid) && uid > 0),
+    );
     const checkedMatch = String(notes || "").match(/\[indices:([^\]]*)\]/);
     const checkedIndices = new Set(
       checkedMatch && checkedMatch[1]
@@ -5914,6 +5942,7 @@ export class TasksService implements OnModuleInit {
         hasAssignedMovs: false,
         allMovsCompleted: allCompleted,
         incompleteAssigneeCount: 0,
+        isMultiAssignee: uniqueTaskAssignees.size > 1,
       };
     }
 
@@ -5928,10 +5957,12 @@ export class TasksService implements OnModuleInit {
     const incompleteAssigneeCount = Array.from(userCompletion.values()).filter(
       (complete) => !complete,
     ).length;
+    const isMultiAssignee = uniqueTaskAssignees.size > 1 || userCompletion.size > 1;
     return {
       hasAssignedMovs: true,
       allMovsCompleted: incompleteAssigneeCount === 0,
       incompleteAssigneeCount,
+      isMultiAssignee,
     };
   }
 

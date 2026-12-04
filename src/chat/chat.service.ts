@@ -108,7 +108,22 @@ export class ChatService implements OnModuleInit {
   ) {}
 
   async onModuleInit() {
+    await this.ensureMessageArchiveColumns();
     await this.ensureInitialChannels();
+  }
+
+  private async ensureMessageArchiveColumns() {
+    try {
+      await this.messageRepo.manager.query(`
+        ALTER TABLE chat_messages
+          ADD COLUMN IF NOT EXISTS deleted_for jsonb DEFAULT '[]'::jsonb,
+          ADD COLUMN IF NOT EXISTS deleted_for_everyone boolean DEFAULT false,
+          ADD COLUMN IF NOT EXISTS deleted_at timestamptz NULL,
+          ADD COLUMN IF NOT EXISTS deleted_by varchar(60) NULL;
+      `);
+    } catch (err: any) {
+      this.logger.warn(`Could not verify message archive columns: ${err?.message}`);
+    }
   }
 
   /**
@@ -381,7 +396,9 @@ export class ChatService implements OnModuleInit {
       if (dto.isPinned !== undefined) existing.is_pinned = dto.isPinned;
       if (dto.description !== undefined) existing.description = dto.description;
       if (dto.lastMessage) existing.last_message = dto.lastMessage;
-      if (dto.unreadCounts) existing.unread_counts = dto.unreadCounts;
+      if (dto.unreadCounts && Object.keys(dto.unreadCounts).length > 0) {
+        existing.unread_counts = dto.unreadCounts;
+      }
       if ((dto as any).isReadOnly !== undefined || (dto as any).is_readonly !== undefined) {
         existing.is_readonly = isReadonly;
       }
@@ -481,7 +498,9 @@ export class ChatService implements OnModuleInit {
         });
       }
 
-      return messages.map((m) => this.mapMessage(m));
+      return messages
+        .filter((m) => !Array.isArray(m.deleted_for) || !m.deleted_for.map(String).includes(String(userId)))
+        .map((m) => this.mapMessage(m));
     }
 
     const messages = await this.messageRepo.find({
@@ -544,6 +563,10 @@ export class ChatService implements OnModuleInit {
         'm.reactions',
         'm.is_edited',
         'm.is_deleted',
+        'm.deleted_for',
+        'm.deleted_for_everyone',
+        'm.deleted_at',
+        'm.deleted_by',
         'm.is_encrypted',
         'm.key_version',
       ])
@@ -560,7 +583,132 @@ export class ChatService implements OnModuleInit {
 
     // Reverse to chronological order (oldest to newest)
     messages.reverse();
-    return messages.map((m) => this.mapMessage(m));
+    const filtered = userId
+      ? messages.filter((m) => !Array.isArray(m.deleted_for) || !m.deleted_for.map(String).includes(String(userId)))
+      : messages;
+    return filtered.map((m) => this.mapMessage(m));
+  }
+
+  async deleteMessage(
+    messageId: string,
+    mode: 'for_me' | 'for_everyone',
+    userId: string,
+  ): Promise<any> {
+    if (!userId || userId === '-1') {
+      throw new ForbiddenException('Authentication is required');
+    }
+    if (mode !== 'for_me' && mode !== 'for_everyone') {
+      throw new BadRequestException('Invalid delete mode. Expected "for_me" or "for_everyone".');
+    }
+
+    const message = await this.messageRepo.findOne({ where: { id: messageId } });
+    if (!message) {
+      throw new NotFoundException('Message not found');
+    }
+
+    const conversationId = message.conversation_id || message.chat_id;
+    const conversation = await this.conversationRepo.findOne({ where: { id: conversationId } });
+    const participantIds = (conversation?.participant_ids || []).map(String);
+
+    if (
+      conversation &&
+      conversation.type !== 'channel' &&
+      participantIds.length > 0 &&
+      !participantIds.includes(String(userId))
+    ) {
+      throw new ForbiddenException('You are not a participant of this conversation');
+    }
+
+    const now = new Date();
+    const actingUid = String(userId);
+
+    if (mode === 'for_me') {
+      const existingDeletedFor = Array.isArray(message.deleted_for)
+        ? message.deleted_for.map(String)
+        : [];
+      if (!existingDeletedFor.includes(actingUid)) {
+        message.deleted_for = [...existingDeletedFor, actingUid];
+        await this.messageRepo.save(message);
+      }
+
+      this.chatGateway.broadcastMessageDeleted(
+        conversationId,
+        {
+          messageId: message.id,
+          chatId: conversationId,
+          mode: 'for_me',
+          userId: actingUid,
+        },
+        participantIds,
+      );
+
+      return {
+        success: true,
+        mode: 'for_me',
+        message: this.mapMessage(message),
+      };
+    }
+
+    // mode === 'for_everyone'
+    if (String(message.sender_id) !== actingUid) {
+      throw new ForbiddenException('Only the message sender can delete this message for everyone.');
+    }
+
+    const DELETE_FOR_EVERYONE_WINDOW_MS = 48 * 60 * 60 * 1000; // 48 hours (WhatsApp-style limit)
+    const sentAtMs = message.created_at
+      ? new Date(message.created_at).getTime()
+      : new Date(message.timestamp || Date.now()).getTime();
+    if (Number.isFinite(sentAtMs) && Date.now() - sentAtMs > DELETE_FOR_EVERYONE_WINDOW_MS) {
+      throw new ForbiddenException('You can only delete messages for everyone within 48 hours of sending.');
+    }
+
+    // Soft-delete / archive: preserve original text, attachments, relationships & audit trail in PostgreSQL
+    if (!message.deleted_for_everyone) {
+      message.deleted_for_everyone = true;
+      message.is_deleted = true;
+      message.deleted_at = now;
+      message.deleted_by = actingUid;
+      await this.messageRepo.save(message);
+    }
+
+    // Update conversation preview if this was the latest message
+    if (conversation) {
+      const lastMsg = conversation.last_message;
+      const msgTs = message.timestamp || message.created_at?.toISOString();
+      if (
+        lastMsg &&
+        ((lastMsg as any).id === message.id ||
+          (lastMsg.senderId === message.sender_id && lastMsg.timestamp === msgTs))
+      ) {
+        conversation.last_message = {
+          ...lastMsg,
+          text: 'This message was deleted',
+          type: 'text',
+        };
+        await this.conversationRepo.save(conversation);
+        this.invalidateCache();
+      }
+    }
+
+    this.chatGateway.broadcastMessageDeleted(
+      conversationId,
+      {
+        messageId: message.id,
+        chatId: conversationId,
+        mode: 'for_everyone',
+        userId: actingUid,
+        deletedForEveryone: true,
+        deletedAt: message.deleted_at?.toISOString() || now.toISOString(),
+        deletedBy: actingUid,
+      },
+      participantIds,
+    );
+
+    return {
+      success: true,
+      mode: 'for_everyone',
+      message: this.mapMessage(message),
+    };
   }
 
   async linkMessageToTask(
@@ -1232,32 +1380,37 @@ export class ChatService implements OnModuleInit {
   }
 
   private mapMessage(entity: ChatMessageEntity): any {
+    const isDeletedForEveryone = Boolean(entity.deleted_for_everyone || entity.is_deleted);
     return {
       id: entity.id,
       chatId: entity.chat_id,
       conversationId: entity.conversation_id || entity.chat_id,
       senderId: entity.sender_id,
-      text: entity.text,
-      content: entity.content || entity.text,
-      type: entity.type,
+      text: isDeletedForEveryone ? 'This message was deleted' : entity.text,
+      content: isDeletedForEveryone ? 'This message was deleted' : (entity.content || entity.text),
+      type: isDeletedForEveryone ? 'text' : entity.type,
       status: entity.status,
       deliveryStatus: entity.delivery_status || entity.status,
       timestamp: entity.timestamp || entity.created_at.toISOString(),
       readAt: entity.read_at ? entity.read_at.toISOString() : undefined,
       readBy: entity.read_by || {},
       deliveredTo: entity.delivered_to || {},
-      replyTo: entity.reply_to || undefined,
+      replyTo: isDeletedForEveryone ? undefined : (entity.reply_to || undefined),
       parentMessageId: entity.parent_message_id || entity.reply_to?.id || undefined,
-      attachment: entity.attachment || undefined,
-      attachments: entity.attachments || (entity.attachment ? [entity.attachment] : []),
-      voiceDuration: entity.voice_duration ?? undefined,
+      attachment: isDeletedForEveryone ? undefined : (entity.attachment || undefined),
+      attachments: isDeletedForEveryone ? [] : (entity.attachments || (entity.attachment ? [entity.attachment] : [])),
+      voiceDuration: isDeletedForEveryone ? undefined : (entity.voice_duration ?? undefined),
       taskId: entity.task_id || undefined,
       linkedTaskId: entity.linked_task_id || undefined,
-      mentions: entity.mentions || undefined,
-      reactions: entity.reactions || [],
+      mentions: isDeletedForEveryone ? undefined : (entity.mentions || undefined),
+      reactions: isDeletedForEveryone ? [] : (entity.reactions || []),
       isEdited: Boolean(entity.is_edited),
-      isDeleted: Boolean(entity.is_deleted),
-      isEncrypted: Boolean(entity.is_encrypted),
+      isDeleted: isDeletedForEveryone,
+      deletedForEveryone: isDeletedForEveryone,
+      deletedFor: Array.isArray(entity.deleted_for) ? entity.deleted_for.map(String) : [],
+      deletedAt: entity.deleted_at ? entity.deleted_at.toISOString() : undefined,
+      deletedBy: entity.deleted_by || undefined,
+      isEncrypted: isDeletedForEveryone ? false : Boolean(entity.is_encrypted),
       keyVersion: entity.key_version || 1,
     };
   }

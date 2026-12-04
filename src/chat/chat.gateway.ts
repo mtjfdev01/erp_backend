@@ -361,6 +361,35 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     this.server.emit('conversation_deleted', { conversationId });
   }
 
+  broadcastMessageDeleted(
+    conversationId: string,
+    payload: {
+      messageId: string;
+      chatId: string;
+      mode: 'for_me' | 'for_everyone';
+      userId: string;
+      deletedForEveryone?: boolean;
+      deletedAt?: string;
+      deletedBy?: string;
+    },
+    participantIds?: string[],
+  ) {
+    if (!this.server) return;
+    if (payload.mode === 'for_me') {
+      // Only notify the acting user's tabs/devices
+      this.server.to(`user_${payload.userId}`).emit('message_deleted', payload);
+      return;
+    }
+
+    let broadcaster = this.server.to(conversationId);
+    if (participantIds && participantIds.length > 0) {
+      for (const pid of participantIds) {
+        broadcaster = broadcaster.to(`user_${pid}`);
+      }
+    }
+    broadcaster.emit('message_deleted', payload);
+  }
+
   getOnlineUserIds(): string[] {
     return Array.from(this.onlineUsers.keys());
   }

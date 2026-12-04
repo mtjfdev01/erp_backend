@@ -6,6 +6,7 @@ import { User, UserRole, Department } from "../users/user.entity";
 import { TasksService } from "../tasks/tasks.service";
 import { Task } from "../tasks/entities/task.entity";
 import {
+  TaskStatus,
   TaskPriority,
   TaskType,
   TaskWorkflowType,
@@ -13,6 +14,7 @@ import {
 import { CreateTaskDto } from "../tasks/dto/create-task.dto";
 import {
   DONATION_PENDING_MOV_ITEMS,
+  DONATION_PENDING_FOLLOW_UP_ENABLED,
   MIN_DONATION_FOLLOW_UP_AMOUNT,
   PENDING_DONATION_FOLLOW_UP_MINUTES,
   WEBSITE_DONATION_FOLLOW_UP_STATUSES,
@@ -61,6 +63,28 @@ export class DonationPendingFollowUpService {
   async processPendingDonationFollowUps(
     options: PendingDonationFollowUpOptions = {},
   ): Promise<PendingDonationFollowUpResult> {
+    if (!DONATION_PENDING_FOLLOW_UP_ENABLED) {
+      await this.taskRepository
+        .createQueryBuilder()
+        .update(Task)
+        .set({ status: TaskStatus.CANCELLED })
+        .where("project_id LIKE :prefix", { prefix: "donation-pending:%" })
+        .andWhere("status != :cancelled", { cancelled: TaskStatus.CANCELLED })
+        .execute();
+
+      return {
+        scanned: 0,
+        created: 0,
+        skippedExisting: 0,
+        skippedNoAgents: 0,
+        skippedStatusChanged: 0,
+        errors: 0,
+        taskIds: [],
+        donationDate: resolveDonationFollowUpDate(options.donationDate),
+        enforcePendingMinutes: false,
+      };
+    }
+
     let donationDate: string;
     try {
       donationDate = resolveDonationFollowUpDate(options.donationDate);
