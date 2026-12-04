@@ -1,4 +1,12 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Logger } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+  Logger,
+  Inject,
+  forwardRef,
+} from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { In, Repository } from "typeorm";
 import { RecurringDonation } from "./entities/recurring-donation.entity";
@@ -14,6 +22,7 @@ import type { ResolvedDataScope } from "../../permissions/data-scope/data-scope.
 import { GeographicScopeService } from "../../permissions/geographic-scope/geographic-scope.service";
 import type { ResolvedGeographicScope } from "../../permissions/geographic-scope/geographic-scope.types";
 import { assertRecurringReconciler } from "../../permissions/reconciler-permissions";
+import { OperationalQueriesService } from "../../dms/operational_queries/operational-queries.service";
 import {
   advanceByFrequency,
   billingIntervalToFrequency,
@@ -85,7 +94,24 @@ export class RecurringDonationsLedgerService {
     private readonly permissionsService: PermissionsService,
     private readonly dataScopeService: DataScopeService,
     private readonly geographicScopeService: GeographicScopeService,
+    @Inject(forwardRef(() => OperationalQueriesService))
+    private readonly operationalQueriesService: OperationalQueriesService,
   ) {}
+
+  private async actorDisplayName(userId?: number | null): Promise<string | null> {
+    const id = Number(userId);
+    if (!Number.isFinite(id) || id <= 0) return null;
+    const user = await this.userRepository.findOne({
+      where: { id },
+      select: ["id", "first_name", "last_name", "email"],
+    });
+    if (!user) return null;
+    return (
+      `${user.first_name || ""} ${user.last_name || ""}`.trim() ||
+      user.email ||
+      null
+    );
+  }
 
   /**
    * Widest of recurring_donations + recurring_donors Access Scope, then Team filter.
@@ -159,6 +185,63 @@ export class RecurringDonationsLedgerService {
     const id = typeof assigned === "object" ? assigned.id : assigned;
     const n = Number(id);
     return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  /**
+   * Resolve subscription for access checks when `:id` may be a subscription
+   * or an installment (attachments are per recurring_donations row).
+   */
+  async resolveSubscriptionForAccess(
+    recurringDonationId: number,
+  ): Promise<{
+    row: RecurringDonation;
+    subscription: RecurringDonation;
+  }> {
+    const row = await this.recurringDonationRepo.findOne({
+      where: { id: recurringDonationId, is_archived: false },
+    });
+    if (!row) {
+      throw new NotFoundException(
+        `Recurring donation with ID ${recurringDonationId} not found`,
+      );
+    }
+
+    if (String(row.record_type || "") === "subscription") {
+      return { row, subscription: row };
+    }
+
+    const parentId = Number(row.parent_id);
+    if (!Number.isFinite(parentId) || parentId <= 0) {
+      throw new NotFoundException(
+        "Installment is missing its parent subscription",
+      );
+    }
+
+    const subscription = await this.recurringDonationRepo.findOne({
+      where: {
+        id: parentId,
+        record_type: "subscription",
+        is_archived: false,
+      },
+      relations: ["created_by"],
+    });
+    if (!subscription) {
+      throw new NotFoundException("Recurring donation subscription not found");
+    }
+    return { row, subscription };
+  }
+
+  /**
+   * Same as assertStaffCanAccessSubscription, but `:id` may be an installment.
+   * Returns the subscription used for scope checks (never deletes existing attachments).
+   */
+  async assertStaffCanAccessRecurringDonationId(
+    user: { id?: number; role?: string; department?: string } | null | undefined,
+    recurringDonationId: number,
+  ): Promise<RecurringDonation> {
+    const { subscription } =
+      await this.resolveSubscriptionForAccess(recurringDonationId);
+    return this.assertStaffCanAccessSubscription(user, subscription.id);
   }
 
   /**
@@ -1025,6 +1108,22 @@ export class RecurringDonationsLedgerService {
       const refreshed = await this.recurringDonationRepo.findOne({
         where: { id: saved.id },
       });
+      try {
+        const actorName = await this.actorDisplayName(userId);
+        await this.operationalQueriesService.notifyRecurringLogged({
+          kind: "subscription",
+          record: {
+            ...((refreshed || saved) as any),
+            donor: donor || null,
+          },
+          actorId: userId,
+          actorName,
+        });
+      } catch (oqErr: any) {
+        this.logger.warn(
+          `Subscription logged operational notice failed: ${oqErr?.message || oqErr}`,
+        );
+      }
       return refreshed || saved;
     }
 
@@ -1034,6 +1133,23 @@ export class RecurringDonationsLedgerService {
       dto.installment_status,
       userId,
     );
+
+    try {
+      const actorName = await this.actorDisplayName(userId);
+      await this.operationalQueriesService.notifyRecurringLogged({
+        kind: "subscription",
+        record: {
+          ...(saved as any),
+          donor: donor || null,
+        },
+        actorId: userId,
+        actorName,
+      });
+    } catch (oqErr: any) {
+      this.logger.warn(
+        `Subscription logged operational notice failed: ${oqErr?.message || oqErr}`,
+      );
+    }
 
     return saved;
   }
@@ -3050,6 +3166,33 @@ export class RecurringDonationsLedgerService {
         userId && userId > 0 ? ({ id: userId } as User) : null,
       );
       attachments_created = result.created;
+    }
+
+    if (createdRows.length) {
+      try {
+        const donor =
+          (await this.donorRepository.findOne({
+            where: { id: subscription.donor_id },
+            select: ["id", "name"],
+          })) || null;
+        const actorName = await this.actorDisplayName(userId);
+        const primary = createdRows[0];
+        await this.operationalQueriesService.notifyRecurringLogged({
+          kind: "installment",
+          record: {
+            ...(primary as any),
+            parent_id: subscription.id,
+            donor,
+          },
+          extraInstallmentIds: createdRows.slice(1).map((r) => r.id),
+          actorId: userId,
+          actorName,
+        });
+      } catch (oqErr: any) {
+        this.logger.warn(
+          `Installment logged operational notice failed: ${oqErr?.message || oqErr}`,
+        );
+      }
     }
 
     return {

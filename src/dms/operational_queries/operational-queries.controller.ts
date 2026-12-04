@@ -14,6 +14,7 @@ import { Response } from "express";
 import { OperationalQueriesService } from "./operational-queries.service";
 import { CreateOperationalQueryDto } from "./dto/create-operational-query.dto";
 import { ReviewOperationalQueryDto } from "./dto/review-operational-query.dto";
+import { MessageOperationalQueryDto } from "./dto/message-operational-query.dto";
 import { JwtGuard } from "src/auth/jwt.guard";
 import { PermissionsGuard } from "../../permissions/guards/permissions.guard";
 import { RequiredPermissions } from "../../permissions/decorators/require-permission.decorator";
@@ -48,6 +49,14 @@ const OQ_REVIEW_GUARD = [
 export class OperationalQueriesController {
   constructor(private readonly service: OperationalQueriesService) {}
 
+  private errorStatus(error: any): number {
+    if (error instanceof ForbiddenException) return HttpStatus.FORBIDDEN;
+    if (String(error?.message || "").toLowerCase().includes("not found")) {
+      return HttpStatus.NOT_FOUND;
+    }
+    return HttpStatus.BAD_REQUEST;
+  }
+
   @Post()
   @RequiredPermissions([...OQ_CREATE_GUARD])
   async create(
@@ -63,17 +72,7 @@ export class OperationalQueriesController {
         data,
       });
     } catch (error: any) {
-      if (error instanceof ForbiddenException) {
-        return res.status(HttpStatus.FORBIDDEN).json({
-          success: false,
-          message: error.message,
-          data: null,
-        });
-      }
-      const status = error.message?.includes("not found")
-        ? HttpStatus.NOT_FOUND
-        : HttpStatus.BAD_REQUEST;
-      return res.status(status).json({
+      return res.status(this.errorStatus(error)).json({
         success: false,
         message: error.message,
         data: null,
@@ -95,10 +94,12 @@ export class OperationalQueriesController {
           subject_type: query.subject_type,
           subject_id: query.subject_id ? Number(query.subject_id) : undefined,
           action: query.action,
+          query_kind: query.query_kind,
           scope: (query.scope as any) || "all",
           page: query.page ? Number(query.page) : undefined,
           pageSize: query.pageSize ? Number(query.pageSize) : undefined,
           search: query.search,
+          include_notices: query.include_notices,
         },
         currentUser,
       );
@@ -116,20 +117,32 @@ export class OperationalQueriesController {
     }
   }
 
+  /** Read-only registry — same definitions Nest uses for approval. */
+  @Get("workflows")
+  @RequiredPermissions([...OQ_VIEW_GUARD])
+  async workflows(@Res() res: Response) {
+    try {
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        data: this.service.listWorkflows(),
+      });
+    } catch (error: any) {
+      return res.status(HttpStatus.BAD_REQUEST).json({
+        success: false,
+        message: error.message,
+        data: [],
+      });
+    }
+  }
+
   @Get(":id")
   @RequiredPermissions([...OQ_VIEW_GUARD])
-  async findOne(
-    @Param("id") id: string,
-    @Res() res: Response,
-  ) {
+  async findOne(@Param("id") id: string, @Res() res: Response) {
     try {
       const data = await this.service.findOne(+id);
       return res.status(HttpStatus.OK).json({ success: true, data });
     } catch (error: any) {
-      const status = error.message?.includes("not found")
-        ? HttpStatus.NOT_FOUND
-        : HttpStatus.BAD_REQUEST;
-      return res.status(status).json({
+      return res.status(this.errorStatus(error)).json({
         success: false,
         message: error.message,
         data: null,
@@ -146,24 +159,18 @@ export class OperationalQueriesController {
     @CurrentUser() currentUser?: any,
   ) {
     try {
-      const data = await this.service.approve(+id, body?.review_note, currentUser);
+      const data = await this.service.approve(
+        +id,
+        body?.review_note,
+        currentUser,
+      );
       return res.status(HttpStatus.OK).json({
         success: true,
         message: "Operational query approved and applied",
         data,
       });
     } catch (error: any) {
-      if (error instanceof ForbiddenException) {
-        return res.status(HttpStatus.FORBIDDEN).json({
-          success: false,
-          message: error.message,
-          data: null,
-        });
-      }
-      const status = error.message?.includes("not found")
-        ? HttpStatus.NOT_FOUND
-        : HttpStatus.BAD_REQUEST;
-      return res.status(status).json({
+      return res.status(this.errorStatus(error)).json({
         success: false,
         message: error.message,
         data: null,
@@ -180,24 +187,74 @@ export class OperationalQueriesController {
     @CurrentUser() currentUser?: any,
   ) {
     try {
-      const data = await this.service.reject(+id, body?.review_note, currentUser);
+      const data = await this.service.reject(
+        +id,
+        body?.review_note,
+        currentUser,
+      );
       return res.status(HttpStatus.OK).json({
         success: true,
         message: "Operational query rejected",
         data,
       });
     } catch (error: any) {
-      if (error instanceof ForbiddenException) {
-        return res.status(HttpStatus.FORBIDDEN).json({
-          success: false,
-          message: error.message,
-          data: null,
-        });
-      }
-      const status = error.message?.includes("not found")
-        ? HttpStatus.NOT_FOUND
-        : HttpStatus.BAD_REQUEST;
-      return res.status(status).json({
+      return res.status(this.errorStatus(error)).json({
+        success: false,
+        message: error.message,
+        data: null,
+      });
+    }
+  }
+
+  @Post(":id/cross-question")
+  @RequiredPermissions([...OQ_REVIEW_GUARD])
+  async crossQuestion(
+    @Param("id") id: string,
+    @Body() body: MessageOperationalQueryDto,
+    @Res() res: Response,
+    @CurrentUser() currentUser?: any,
+  ) {
+    try {
+      const data = await this.service.crossQuestion(
+        +id,
+        body?.message,
+        currentUser,
+      );
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        message: "Cross-question sent to requester",
+        data,
+      });
+    } catch (error: any) {
+      return res.status(this.errorStatus(error)).json({
+        success: false,
+        message: error.message,
+        data: null,
+      });
+    }
+  }
+
+  @Post(":id/reply")
+  @RequiredPermissions([...OQ_CREATE_GUARD])
+  async reply(
+    @Param("id") id: string,
+    @Body() body: MessageOperationalQueryDto,
+    @Res() res: Response,
+    @CurrentUser() currentUser?: any,
+  ) {
+    try {
+      const data = await this.service.replyClarification(
+        +id,
+        body?.message,
+        currentUser,
+      );
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        message: "Clarification reply submitted",
+        data,
+      });
+    } catch (error: any) {
+      return res.status(this.errorStatus(error)).json({
         success: false,
         message: error.message,
         data: null,
@@ -220,17 +277,7 @@ export class OperationalQueriesController {
         data,
       });
     } catch (error: any) {
-      if (error instanceof ForbiddenException) {
-        return res.status(HttpStatus.FORBIDDEN).json({
-          success: false,
-          message: error.message,
-          data: null,
-        });
-      }
-      const status = error.message?.includes("not found")
-        ? HttpStatus.NOT_FOUND
-        : HttpStatus.BAD_REQUEST;
-      return res.status(status).json({
+      return res.status(this.errorStatus(error)).json({
         success: false,
         message: error.message,
         data: null,

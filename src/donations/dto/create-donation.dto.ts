@@ -198,6 +198,16 @@ export class CreateDonationDto {
   @IsNumber()
   campaign_id?: number;
 
+  /** Peer-to-peer crowdfunding campaign id (separate from marketing campaigns). */
+  @IsOptional()
+  @IsNumber()
+  crowdfunding_campaign_id?: number;
+
+  /** Peer-to-peer fundraiser page id. */
+  @IsOptional()
+  @IsNumber()
+  crowdfunding_fundraiser_id?: number;
+
   @IsOptional()
   @IsNumber()
   sub_program_id?: number;

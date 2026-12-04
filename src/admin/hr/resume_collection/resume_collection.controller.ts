@@ -187,7 +187,66 @@ export class ResumeCollectionController {
 
   }
 
-
+  /** Excel export of text fields only (not resume files). Must be before :id routes. */
+  @Post("export")
+  @RequiredPermissions([
+    "hr.resume_collection.list_view",
+    "hr.resume_collection.view",
+    "super_admin",
+  ])
+  async exportExcel(
+    @Body()
+    body: {
+      ids?: number[];
+      search?: string;
+      applicant_name?: string;
+      phone?: string;
+      email?: string;
+      cnic?: string;
+      address?: string;
+      city?: string;
+      role?: string;
+      experience?: string;
+      education?: string;
+      department?: Department;
+      notes?: string;
+    },
+    @Res() res: Response,
+  ) {
+    try {
+      const { buffer, filename } =
+        await this.resumeCollectionService.exportExcel({
+          ids: body?.ids,
+          search: body?.search,
+          applicant_name: body?.applicant_name,
+          phone: body?.phone,
+          email: body?.email,
+          cnic: body?.cnic,
+          address: body?.address,
+          city: body?.city,
+          role: body?.role,
+          experience: body?.experience,
+          education: body?.education,
+          department: body?.department,
+          notes: body?.notes,
+        });
+      res.set({
+        "Content-Type":
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Length": buffer.length,
+      });
+      return res.send(buffer);
+    } catch (error: any) {
+      const status =
+        error?.status || error?.statusCode || HttpStatus.BAD_REQUEST;
+      return res.status(status).json({
+        success: false,
+        message: error?.message || "Failed to export resume collection",
+        data: null,
+      });
+    }
+  }
 
   @Get(":id/file")
   @RequiredPermissions([

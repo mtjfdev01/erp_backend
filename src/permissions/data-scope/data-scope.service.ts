@@ -55,7 +55,9 @@ export class DataScopeService {
     const scope = modulePerms.scope;
     if (
       scope === "self" ||
+      scope === "team_direct" ||
       scope === "team" ||
+      scope === "team_all" ||
       scope === "department" ||
       scope === "org"
     ) {
@@ -310,13 +312,27 @@ export class DataScopeService {
       };
     }
 
-    if (scopeType === "team") {
+    if (scopeType === "team_direct") {
+      // Direct reports only + self
+      const reportIds = await this.getDirectReportIds(numericUserId);
+      const allowed = Array.from(new Set([numericUserId, ...reportIds]));
+      return {
+        bypass: false,
+        type: "team_direct",
+        allowedUserIds: allowed,
+        userId: numericUserId,
+        userDepartment,
+      };
+    }
+
+    if (scopeType === "team" || scopeType === "team_all") {
       // Full reporting tree (all depths) + self
+      // `team` kept for backward compatibility (same as team_all)
       const reportIds = await this.getAllReportIds(numericUserId);
       const allowed = Array.from(new Set([numericUserId, ...reportIds]));
       return {
         bypass: false,
-        type: "team",
+        type: scopeType === "team_all" ? "team_all" : "team",
         allowedUserIds: allowed,
         userId: numericUserId,
         userDepartment,
@@ -348,9 +364,11 @@ export class DataScopeService {
 
     const rank: Record<DataScopeType, number> = {
       self: 1,
-      team: 2,
-      department: 3,
-      org: 4,
+      team_direct: 2,
+      team: 3,
+      team_all: 3,
+      department: 4,
+      org: 5,
     };
 
     const wider = rank[a.type] >= rank[b.type] ? a : b;

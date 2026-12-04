@@ -1,4 +1,4 @@
-import { Module } from "@nestjs/common";
+import { Module, forwardRef } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 import { RecurringDonation } from "./entities/recurring-donation.entity";
 import { RecurringDonationAttachment } from "./entities/recurring-donation-attachment.entity";
@@ -15,6 +15,7 @@ import { EmailModule } from "../../email/email.module";
 import { WhatsAppService } from "../../utils/services/whatsapp.service";
 import { DonorModule } from "src/dms/donor/donor.module";
 import { User } from "src/users/user.entity";
+import { OperationalQueriesModule } from "../../dms/operational_queries/operational-queries.module";
 
 @Module({
   imports: [
@@ -33,6 +34,7 @@ import { User } from "src/users/user.entity";
     PermissionsModule,
     EmailModule,
     DonorModule,
+    forwardRef(() => OperationalQueriesModule),
   ],
   controllers: [RecurringDonationsController],
   providers: [

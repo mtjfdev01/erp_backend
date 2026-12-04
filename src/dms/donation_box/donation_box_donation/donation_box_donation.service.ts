@@ -4,6 +4,8 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
+  forwardRef,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, ILike, SelectQueryBuilder } from "typeorm";
@@ -34,6 +36,7 @@ import { ResolvedGeographicScope } from "../../../permissions/geographic-scope/g
 import { DonationBoxGeoRecord } from "../../../permissions/geographic-scope/geographic-scope.types";
 import { PermissionsService } from "../../../permissions/permissions.service";
 import { assertBoxCollectionReconciler } from "../../../permissions/reconciler-permissions";
+import { OperationalQueriesService } from "../../operational_queries/operational-queries.service";
 
 interface PaginationOptions {
   page: number;
@@ -73,6 +76,8 @@ export class DonationBoxDonationService {
     private readonly dataScopeService: DataScopeService,
     private readonly geographicScopeService: GeographicScopeService,
     private readonly permissionsService: PermissionsService,
+    @Inject(forwardRef(() => OperationalQueriesService))
+    private readonly operationalQueriesService: OperationalQueriesService,
   ) {}
 
   async resolveCollectionScope(currentUser?: {
@@ -246,6 +251,60 @@ export class DonationBoxDonationService {
   /**
    * Create a new donation box collection record
    */
+  /**
+   * Only an assigned FRD officer, a manager of any assignee, or super_admin
+   * may add a collection for this box.
+   */
+  private async assertCanAddCollectionForBox(
+    box: DonationBox,
+    currentUserId?: number,
+  ): Promise<void> {
+    const userId = Number(currentUserId);
+    if (!Number.isFinite(userId) || userId <= 0 || userId === -1) {
+      throw new ForbiddenException(
+        "Authentication required to add a collection",
+      );
+    }
+
+    if (await this.permissionsService.hasPermission(userId, "super_admin")) {
+      return;
+    }
+
+    const assignedIds = Array.from(
+      new Set(
+        (box.assignedUsers || [])
+          .map((u) => Number(u?.id))
+          .filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    );
+
+    if (assignedIds.includes(userId)) {
+      return;
+    }
+
+    if (assignedIds.length > 0) {
+      const managesAssignee = await this.userRepository
+        .createQueryBuilder("u")
+        .where("u.id IN (:...ids)", { ids: assignedIds })
+        .andWhere("u.is_archived = false")
+        .andWhere(
+          `(u.manager_id = :mid OR EXISTS (
+            SELECT 1 FROM user_managers um
+            WHERE um.user_id = u.id AND um.manager_id = :mid
+          ))`,
+          { mid: userId },
+        )
+        .getCount();
+      if (managesAssignee > 0) {
+        return;
+      }
+    }
+
+    throw new ForbiddenException(
+      "Only an assigned officer, their manager, or a super admin can add a collection for this donation box",
+    );
+  }
+
   async create(
     createDonationBoxDonationDto: CreateDonationBoxDonationDto,
     currentUserId?: number,
@@ -254,6 +313,7 @@ export class DonationBoxDonationService {
       // Validate that donation box exists
       const donationBox = await this.donationBoxRepository.findOne({
         where: { id: createDonationBoxDonationDto.donation_box_id },
+        relations: ["assignedUsers"],
       });
 
       if (!donationBox) {
@@ -261,6 +321,18 @@ export class DonationBoxDonationService {
           `Donation box with ID ${createDonationBoxDonationDto.donation_box_id} not found`,
         );
       }
+      if (donationBox.is_archived) {
+        throw new BadRequestException(
+          "Cannot add a collection to an archived donation box",
+        );
+      }
+      if (String(donationBox.status || "").toLowerCase() !== "active") {
+        throw new BadRequestException(
+          "Collections can only be added for active donation boxes",
+        );
+      }
+
+      await this.assertCanAddCollectionForBox(donationBox, currentUserId);
 
       // Validate collection amount
       if (createDonationBoxDonationDto.collection_amount < 0) {
@@ -313,7 +385,7 @@ export class DonationBoxDonationService {
       // Dashboard aggregates removed (fundraising dashboard reads directly from main tables)
 
       // Return with relations
-      return await this.donationBoxDonationRepository.findOne({
+      const withRelations = await this.donationBoxDonationRepository.findOne({
         where: { id: savedCollection.id },
         relations: [
           "donation_box",
@@ -323,6 +395,21 @@ export class DonationBoxDonationService {
           "updated_by",
         ],
       });
+
+      // Informative OQ → managers + box-collection reconcilers (workbench approve)
+      try {
+        await this.operationalQueriesService.notifyCollectionLogged({
+          collection: withRelations || savedCollection,
+          actorId: auditUserId || withRelations?.collected_by_id || null,
+        });
+      } catch (notifyErr: any) {
+        console.warn(
+          "Collection logged operational notice failed:",
+          notifyErr?.message || notifyErr,
+        );
+      }
+
+      return withRelations;
     } catch (error) {
       console.log("error", error);
       if (

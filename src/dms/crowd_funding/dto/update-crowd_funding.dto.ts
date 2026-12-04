@@ -1,4 +1,2 @@
-import { PartialType } from '@nestjs/mapped-types';
-import { CreateCrowdFundingDto } from './create-crowd_funding.dto';
-
-export class UpdateCrowdFundingDto extends PartialType(CreateCrowdFundingDto) {}
+/** @deprecated Use UpdateCrowdfundingCampaignDto */
+export { UpdateCrowdfundingCampaignDto as UpdateCrowdFundingDto } from "./update-crowdfunding-campaign.dto";

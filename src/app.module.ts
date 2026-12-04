@@ -29,6 +29,7 @@ import { areCronJobsEnabled } from "./crons/cron-env";
 import { QrCodeModule } from "./qr_code/qr_code.module";
 import { DashboardModule } from "./dashboard/dashboard.module";
 import { TasksModule } from "./tasks/tasks.module";
+import { TimesheetsModule } from "./timesheets/timesheets.module";
 import { ComplaintsModule } from "./complaints/complaints.module";
 import { ProgressTrackingModule } from "./progress_tracking/progress-tracking.module";
 import { NewDashboardModule } from "./new_dashboard/new_dashboard.module";
@@ -43,6 +44,7 @@ import { ExternalModule } from "./external/external.module";
 import { ChatModule } from "./chat/chat.module";
 import { ApiKeysModule } from "./api-keys/api-keys.module";
 import { PreventHardDeleteBootstrap } from "./database/prevent-hard-delete.bootstrap";
+import { TasksChatColumnsBootstrap } from "./database/tasks-chat-columns.bootstrap";
 
 @Module({
   imports: [
@@ -96,6 +98,7 @@ import { PreventHardDeleteBootstrap } from "./database/prevent-hard-delete.boots
     QrCodeModule,
     DashboardModule,
     TasksModule,
+    TimesheetsModule,
     ComplaintsModule,
     ProgressTrackingModule,
     NewDashboardModule,
@@ -110,6 +113,10 @@ import { PreventHardDeleteBootstrap } from "./database/prevent-hard-delete.boots
     ApiKeysModule,
   ],
   controllers: [AppController],
-  providers: [AppService, PreventHardDeleteBootstrap],
+  providers: [
+    AppService,
+    PreventHardDeleteBootstrap,
+    TasksChatColumnsBootstrap,
+  ],
 })
 export class AppModule {}
