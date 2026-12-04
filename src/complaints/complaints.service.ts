@@ -2494,7 +2494,7 @@ export class ComplaintsService {
     const oldStatus = task.status;
     if (nextStatus === ComplaintStatus.COMPLETED && !dto.force_complete) {
       const completion = this.getMovCompletionSummary(task);
-      if (completion.incompleteAssigneeCount > 0) {
+      if (completion.isMultiAssignee && completion.incompleteAssigneeCount > 0) {
         throw new ConflictException({
           code: "INCOMPLETE_MOV_CONFIRMATION_REQUIRED",
           message: `${completion.incompleteAssigneeCount} assignees still have incomplete MOVs.`,
@@ -3341,11 +3341,17 @@ export class ComplaintsService {
     hasAssignedMovs: boolean;
     allMovsCompleted: boolean;
     incompleteAssigneeCount: number;
+    isMultiAssignee: boolean;
   } {
     const movItems = Array.isArray(task.mov_items) ? task.mov_items : [];
     const assignments = Array.isArray(task.mov_assignments)
       ? task.mov_assignments.filter((item) => Number.isInteger(Number(item.mov_index)))
       : [];
+    const uniqueTaskAssignees = new Set(
+      (Array.isArray(task.assigned_user_ids) ? task.assigned_user_ids : [])
+        .map((uid) => Number(uid))
+        .filter((uid) => Number.isInteger(uid) && uid > 0),
+    );
     const checkedMatch = String(notes || "").match(/\[indices:([^\]]*)\]/);
     const checkedIndices = new Set(
       checkedMatch && checkedMatch[1]
@@ -3359,6 +3365,7 @@ export class ComplaintsService {
         hasAssignedMovs: false,
         allMovsCompleted: allCompleted,
         incompleteAssigneeCount: 0,
+        isMultiAssignee: uniqueTaskAssignees.size > 1,
       };
     }
 
@@ -3373,10 +3380,12 @@ export class ComplaintsService {
     const incompleteAssigneeCount = Array.from(userCompletion.values()).filter(
       (complete) => !complete,
     ).length;
+    const isMultiAssignee = uniqueTaskAssignees.size > 1 || userCompletion.size > 1;
     return {
       hasAssignedMovs: true,
       allMovsCompleted: incompleteAssigneeCount === 0,
       incompleteAssigneeCount,
+      isMultiAssignee,
     };
   }
 
