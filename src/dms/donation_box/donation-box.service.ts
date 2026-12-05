@@ -8,7 +8,11 @@ import {
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, In, ILike, IsNull, SelectQueryBuilder } from "typeorm";
-import { BoxStatus, DonationBox } from "./entities/donation-box.entity";
+import {
+  BoxStatus,
+  BoxType,
+  DonationBox,
+} from "./entities/donation-box.entity";
 import { DonationBoxPlacement } from "./entities/donation-box-placement.entity";
 import { CreateDonationBoxDto } from "./dto/create-donation-box.dto";
 import { UpdateDonationBoxDto } from "./dto/update-donation-box.dto";
@@ -367,7 +371,12 @@ export class DonationBoxService {
       // Create donation box entity
       const { assigned_user_ids, ...boxData } = createDonationBoxDto;
       const auditUserId = this.donationBoxAuditUserId(currentUser?.id);
-      const normalizedBoxIdNo = this.normalizeOptionalText(boxData.box_id_no);
+      // Auto Unit ID: CITY-SIZE-N (size-independent sequence). Keep manual value if provided.
+      const normalizedBoxIdNo = await this.resolveBoxIdNoForCreate(
+        boxData.box_id_no,
+        boxData.city_id,
+        boxData.box_type,
+      );
       const normalizedKeyNo = this.normalizeOptionalText(boxData.key_no);
       const hasGps =
         boxData.registration_latitude != null &&
@@ -673,6 +682,105 @@ export class DonationBoxService {
     if (value === undefined || value === null) return null;
     const s = String(value).trim();
     return s || null;
+  }
+
+  /** Size letter in Unit ID: S / M / L / C */
+  private boxTypeSizeLetter(boxType?: string | null): string {
+    const t = String(boxType || "")
+      .trim()
+      .toLowerCase();
+    if (t === BoxType.SMALL || t === "small") return "S";
+    if (t === BoxType.LARGE || t === "large") return "L";
+    if (t === BoxType.CUSTOM || t === "custom") return "C";
+    return "M";
+  }
+
+  private normalizeCityCode(raw: string): string {
+    const letters = String(raw || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "");
+    return letters.slice(0, 10) || "UNK";
+  }
+
+  private async resolveCityCodeForUnitId(
+    cityId?: number | null,
+  ): Promise<string> {
+    if (cityId == null || !Number.isFinite(Number(cityId))) {
+      throw new BadRequestException(
+        "city_id is required to auto-generate Unit ID",
+      );
+    }
+    const city = await this.cityRepository.findOne({
+      where: { id: Number(cityId) },
+    });
+    if (!city) {
+      throw new NotFoundException(`City with ID ${cityId} not found`);
+    }
+    if (city.code?.trim()) {
+      return this.normalizeCityCode(city.code);
+    }
+    return this.normalizeCityCode(String(city.name || "").slice(0, 3));
+  }
+
+  /**
+   * Unit ID format: {CITY_CODE}-{SIZE}-{N}
+   * e.g. ABH-M-3, ABH-S-154
+   * N is city-wide and size-independent (max existing suffix for that city code + 1).
+   * Never rewrites existing box_id_no values.
+   */
+  private async generateNextUnitId(
+    cityId?: number | null,
+    boxType?: string | null,
+  ): Promise<string> {
+    const cityCode = await this.resolveCityCodeForUnitId(cityId);
+    const sizeLetter = this.boxTypeSizeLetter(boxType);
+    const pattern = `^${cityCode}-[A-Za-z]+-[0-9]+$`;
+    // Include archived rows so unique(box_id_no) never collides with historical IDs.
+    const rows = await this.donationBoxRepository
+      .createQueryBuilder("b")
+      .select("b.box_id_no", "box_id_no")
+      .where("b.box_id_no IS NOT NULL")
+      .andWhere("b.box_id_no ~* :pat", { pat: pattern })
+      .getRawMany();
+
+    let maxSeq = 0;
+    const re = new RegExp(`^${cityCode}-[A-Za-z]+-(\\d+)$`, "i");
+    for (const row of rows) {
+      const match = String(row.box_id_no || "")
+        .trim()
+        .match(re);
+      if (!match) continue;
+      const n = Number.parseInt(match[1], 10);
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    }
+
+    return `${cityCode}-${sizeLetter}-${maxSeq + 1}`;
+  }
+
+  private async resolveBoxIdNoForCreate(
+    provided: unknown,
+    cityId?: number | null,
+    boxType?: string | null,
+  ): Promise<string> {
+    const manual = this.normalizeOptionalText(provided);
+    if (manual) return manual;
+
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const candidate = await this.generateNextUnitId(cityId, boxType);
+      const clash = await this.donationBoxRepository.findOne({
+        where: { box_id_no: candidate },
+      });
+      if (!clash) return candidate;
+      lastError = new ConflictException(
+        `Unit ID ${candidate} already exists; retrying`,
+      );
+    }
+    throw (
+      lastError ||
+      new ConflictException("Could not allocate a unique Unit ID")
+    );
   }
 
   /** Resolve city/route for import rows (used by handler for in-file dedupe). */
@@ -1502,6 +1610,16 @@ export class DonationBoxService {
       const scalarPatch = this.buildDonationBoxPatch(
         updateData as Record<string, unknown>,
       );
+
+      // Never blank out an existing Unit ID (preserve historical data).
+      if (
+        Object.prototype.hasOwnProperty.call(scalarPatch, "box_id_no") &&
+        (scalarPatch.box_id_no == null || scalarPatch.box_id_no === "")
+      ) {
+        if (donationBox.box_id_no) {
+          delete scalarPatch.box_id_no;
+        }
+      }
 
       const nextStatus =
         (scalarPatch.status as BoxStatus | undefined) ?? donationBox.status;

@@ -32,6 +32,14 @@ import {
 export class TimesheetsController {
   constructor(private readonly timesheetsService: TimesheetsService) {}
 
+  private actorFromReq(req: any) {
+    return {
+      id: Number(req.user?.id),
+      role: req.user?.role,
+      department: req.user?.department,
+    };
+  }
+
   @Post()
   @RequiredPermissions([...TIMESHEETS_CREATE_GUARD])
   async create(
@@ -61,14 +69,18 @@ export class TimesheetsController {
   async summary(
     @Query("start_date") startDate: string,
     @Query("end_date") endDate: string,
+    @Query("team_filter") teamFilter: string,
+    @Query("team_filter_user_id") teamFilterUserId: string,
     @Request() req: any,
     @Res() res: Response,
   ) {
     try {
       const data = await this.timesheetsService.summary({
-        userId: req.user?.id,
+        actor: this.actorFromReq(req),
         startDate,
         endDate,
+        teamFilter: teamFilter || "me",
+        teamFilterUserId: teamFilterUserId || undefined,
       });
       return res.status(HttpStatus.OK).json({
         success: true,
@@ -85,7 +97,7 @@ export class TimesheetsController {
   }
 
   /**
-   * Manager dashboard — reportee activity + listing.
+   * Manager dashboard — scoped team activity + listing.
    * Must be registered before :id.
    */
   @Get("dashboard")
@@ -103,7 +115,7 @@ export class TimesheetsController {
   ) {
     try {
       const data = await this.timesheetsService.dashboard({
-        managerId: req.user?.id,
+        actor: this.actorFromReq(req),
         startDate: startDate || undefined,
         endDate: endDate || undefined,
         teamFilter: teamFilter || "entire",
@@ -133,6 +145,8 @@ export class TimesheetsController {
     @Query("start_date") startDate: string,
     @Query("end_date") endDate: string,
     @Query("task_id") taskId: string,
+    @Query("team_filter") teamFilter: string,
+    @Query("team_filter_user_id") teamFilterUserId: string,
     @Query("page") page: string,
     @Query("pageSize") pageSize: string,
     @Request() req: any,
@@ -140,10 +154,12 @@ export class TimesheetsController {
   ) {
     try {
       const result = await this.timesheetsService.list({
-        userId: req.user?.id,
+        actor: this.actorFromReq(req),
         startDate: startDate || undefined,
         endDate: endDate || undefined,
         taskId: taskId ? Number(taskId) : undefined,
+        teamFilter: teamFilter || "me",
+        teamFilterUserId: teamFilterUserId || undefined,
         page: page ? Number(page) : 1,
         pageSize: pageSize ? Number(pageSize) : 50,
       });
@@ -169,7 +185,10 @@ export class TimesheetsController {
     @Res() res: Response,
   ) {
     try {
-      const data = await this.timesheetsService.findOne(+id, req.user?.id);
+      const data = await this.timesheetsService.findOne(
+        +id,
+        this.actorFromReq(req),
+      );
       return res.status(HttpStatus.OK).json({
         success: true,
         message: "Work log retrieved successfully",

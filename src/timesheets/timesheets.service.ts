@@ -5,14 +5,19 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository } from "typeorm";
+import { Repository, SelectQueryBuilder } from "typeorm";
 import { WorkLog } from "./entities/work-log.entity";
 import { CreateWorkLogDto } from "./dto/create-work-log.dto";
 import { UpdateWorkLogDto } from "./dto/update-work-log.dto";
 import { Task } from "../tasks/entities/task.entity";
-import { User } from "../users/user.entity";
 import { DataScopeService } from "../permissions/data-scope/data-scope.service";
-import { PermissionsService } from "../permissions/permissions.service";
+import { ResolvedDataScope } from "../permissions/data-scope/data-scope.types";
+
+type TimesheetActor = {
+  id: number;
+  role?: string;
+  department?: string;
+};
 
 @Injectable()
 export class TimesheetsService {
@@ -21,10 +26,7 @@ export class TimesheetsService {
     private readonly workLogRepo: Repository<WorkLog>,
     @InjectRepository(Task)
     private readonly taskRepo: Repository<Task>,
-    @InjectRepository(User)
-    private readonly userRepo: Repository<User>,
     private readonly dataScopeService: DataScopeService,
-    private readonly permissionsService: PermissionsService,
   ) {}
 
   private computeDurationSeconds(startedAt: Date, endedAt: Date): number {
@@ -38,6 +40,68 @@ export class TimesheetsService {
   private assertOwned(log: WorkLog, userId: number): void {
     if (Number(log.user_id) !== Number(userId)) {
       throw new ForbiddenException("You can only manage your own work logs");
+    }
+  }
+
+  /**
+   * Access Scope (+ optional Team filter) for timesheets.
+   * Uses tasking.timesheets scope, merged with tasking.tasks so legacy
+   * task viewers keep their ceiling until timesheets scope is configured.
+   */
+  private async resolveTimesheetScope(params: {
+    actor: TimesheetActor;
+    teamFilter?: string | null;
+    teamFilterUserId?: string | number | null;
+  }): Promise<ResolvedDataScope> {
+    const timesheetsScope = await this.dataScopeService.resolveScope(
+      params.actor.id,
+      params.actor.role,
+      params.actor.department,
+      "tasking",
+      "timesheets",
+    );
+    const tasksScope = await this.dataScopeService.resolveScope(
+      params.actor.id,
+      params.actor.role,
+      params.actor.department,
+      "tasking",
+      "tasks",
+    );
+    let scope = this.dataScopeService.mergeScopes(timesheetsScope, tasksScope);
+
+    const teamFilter = this.dataScopeService.parseTeamFilter(
+      params.teamFilter,
+      params.teamFilterUserId,
+    );
+    if (teamFilter) {
+      scope = await this.dataScopeService.narrowScopeWithTeamFilter(
+        scope,
+        teamFilter,
+      );
+    }
+    return scope;
+  }
+
+  private applyScopeToLogsQuery(
+    qb: SelectQueryBuilder<WorkLog>,
+    scope: ResolvedDataScope,
+  ): void {
+    if (scope.bypass || scope.type === "org" || scope.allowedUserIds == null) {
+      return;
+    }
+    this.dataScopeService.applyUserIdsFilter(qb, scope.allowedUserIds, {
+      columns: ["log.user_id"],
+      paramKey: "tsScopeUserIds",
+    });
+  }
+
+  private assertInScope(log: WorkLog, scope: ResolvedDataScope): void {
+    if (scope.bypass || scope.type === "org" || scope.allowedUserIds == null) {
+      return;
+    }
+    const allowed = new Set(scope.allowedUserIds.map(Number));
+    if (!allowed.has(Number(log.user_id))) {
+      throw new ForbiddenException("You do not have access to this work log");
     }
   }
 
@@ -163,21 +227,24 @@ export class TimesheetsService {
     await this.workLogRepo.save(log);
   }
 
-  async findOne(id: number, userId: number): Promise<WorkLog> {
+  async findOne(id: number, actor: TimesheetActor): Promise<WorkLog> {
     const log = await this.workLogRepo.findOne({
       where: { id, is_archived: false },
       relations: ["task", "user"],
     });
     if (!log) throw new NotFoundException(`Work log ${id} not found`);
-    this.assertOwned(log, userId);
+    const scope = await this.resolveTimesheetScope({ actor });
+    this.assertInScope(log, scope);
     return log;
   }
 
   async list(params: {
-    userId: number;
+    actor: TimesheetActor;
     startDate?: string;
     endDate?: string;
     taskId?: number;
+    teamFilter?: string | null;
+    teamFilterUserId?: string | number | null;
     page?: number;
     pageSize?: number;
   }): Promise<{
@@ -193,12 +260,19 @@ export class TimesheetsService {
     const page = Math.max(1, Number(params.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(params.pageSize) || 50));
 
+    const scope = await this.resolveTimesheetScope({
+      actor: params.actor,
+      teamFilter: params.teamFilter ?? "me",
+      teamFilterUserId: params.teamFilterUserId,
+    });
+
     const qb = this.workLogRepo
       .createQueryBuilder("log")
       .leftJoinAndSelect("log.task", "task")
       .leftJoinAndSelect("log.user", "user")
-      .where("log.is_archived = false")
-      .andWhere("log.user_id = :userId", { userId: params.userId });
+      .where("log.is_archived = false");
+
+    this.applyScopeToLogsQuery(qb, scope);
 
     if (params.startDate) {
       qb.andWhere("log.started_at >= :startDate", {
@@ -268,69 +342,11 @@ export class TimesheetsService {
   }
 
   /**
-   * Resolve which user ids a manager may see on the timesheets dashboard.
-   * Defaults to entire reporting tree (reportees only).
-   */
-  async resolveDashboardUserIds(params: {
-    managerId: number;
-    teamFilter?: string | null;
-    teamFilterUserId?: string | number | null;
-  }): Promise<number[]> {
-    const managerId = Number(params.managerId);
-    if (!managerId) return [];
-
-    const mode = String(params.teamFilter || "entire")
-      .trim()
-      .toLowerCase();
-    const permissions =
-      await this.permissionsService.getUserPermissions(managerId);
-    const manager = await this.userRepo.findOne({
-      where: { id: managerId },
-      select: ["id", "role"],
-    });
-    const isSuperAdmin = this.dataScopeService.isSuperAdmin(
-      manager?.role,
-      permissions,
-    );
-
-    if (mode === "me") {
-      return [managerId];
-    }
-
-    if (mode === "user") {
-      const pick = Number(params.teamFilterUserId);
-      if (!pick) return [];
-      if (isSuperAdmin || pick === managerId) return [pick];
-      const tree = new Set([
-        managerId,
-        ...(await this.dataScopeService.getAllReportIds(managerId)),
-      ]);
-      return tree.has(pick) ? [pick] : [];
-    }
-
-    if (mode === "direct") {
-      return this.dataScopeService.getDirectReportIds(managerId);
-    }
-
-    // entire | all — full reporting tree (reportees only)
-    if (isSuperAdmin && (mode === "all" || mode === "entire")) {
-      if (mode === "all") {
-        const rows = await this.userRepo.find({
-          where: { is_archived: false, isActive: true },
-          select: ["id"],
-        });
-        return rows.map((u) => Number(u.id)).filter((id) => id > 0);
-      }
-    }
-
-    return this.dataScopeService.getAllReportIds(managerId);
-  }
-
-  /**
-   * Manager dashboard: reportee activity summary + paginated timesheet listing.
+   * Manager dashboard: scoped team activity summary + paginated listing.
+   * Ceiling comes from tasking.timesheets Access Scope; Team filter narrows within it.
    */
   async dashboard(params: {
-    managerId: number;
+    actor: TimesheetActor;
     startDate?: string;
     endDate?: string;
     teamFilter?: string | null;
@@ -345,6 +361,7 @@ export class TimesheetsService {
       team_filter: string;
       team_filter_user_id: number | null;
       reportee_count: number;
+      access_scope: string;
     };
     totals: {
       duration_seconds: number;
@@ -366,16 +383,10 @@ export class TimesheetsService {
       totalPages: number;
     };
   }> {
-    const managerId = Number(params.managerId);
+    const managerId = Number(params.actor?.id);
     if (!managerId) {
       throw new BadRequestException("Authenticated user required");
     }
-
-    const userIds = await this.resolveDashboardUserIds({
-      managerId,
-      teamFilter: params.teamFilter,
-      teamFilterUserId: params.teamFilterUserId,
-    });
 
     const page = Math.max(1, Number(params.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(params.pageSize) || 25));
@@ -384,7 +395,18 @@ export class TimesheetsService {
       .toLowerCase();
     const pickedUserId = Number(params.teamFilterUserId) || null;
 
-    if (!userIds.length) {
+    const scope = await this.resolveTimesheetScope({
+      actor: params.actor,
+      teamFilter,
+      teamFilterUserId: params.teamFilterUserId,
+    });
+
+    const scopedUserCount =
+      scope.bypass || scope.type === "org" || scope.allowedUserIds == null
+        ? -1
+        : scope.allowedUserIds.length;
+
+    if (scopedUserCount === 0) {
       return {
         filters: {
           start_date: params.startDate || null,
@@ -392,6 +414,7 @@ export class TimesheetsService {
           team_filter: teamFilter,
           team_filter_user_id: pickedUserId,
           reportee_count: 0,
+          access_scope: scope.type,
         },
         totals: {
           duration_seconds: 0,
@@ -408,8 +431,9 @@ export class TimesheetsService {
       .createQueryBuilder("log")
       .leftJoinAndSelect("log.task", "task")
       .leftJoinAndSelect("log.user", "user")
-      .where("log.is_archived = false")
-      .andWhere("log.user_id IN (:...userIds)", { userIds });
+      .where("log.is_archived = false");
+
+    this.applyScopeToLogsQuery(qb, scope);
 
     if (params.startDate) {
       qb.andWhere("log.started_at >= :startDate", {
@@ -455,8 +479,9 @@ export class TimesheetsService {
       .addSelect("MAX(user.first_name)", "first_name")
       .addSelect("MAX(user.last_name)", "last_name")
       .addSelect("MAX(user.email)", "email")
-      .where("log.is_archived = false")
-      .andWhere("log.user_id IN (:...userIds)", { userIds });
+      .where("log.is_archived = false");
+
+    this.applyScopeToLogsQuery(byQb, scope);
 
     if (params.startDate) {
       byQb.andWhere("log.started_at >= :startDate", {
@@ -504,7 +529,9 @@ export class TimesheetsService {
         end_date: params.endDate || null,
         team_filter: teamFilter,
         team_filter_user_id: pickedUserId,
-        reportee_count: userIds.length,
+        reportee_count:
+          scopedUserCount < 0 ? byRows.length : scopedUserCount,
+        access_scope: scope.type,
       },
       totals: {
         duration_seconds: Number(totalsRaw?.duration_seconds || 0),
@@ -537,9 +564,11 @@ export class TimesheetsService {
    * Day-grouped summary for timesheet week/day views.
    */
   async summary(params: {
-    userId: number;
+    actor: TimesheetActor;
     startDate: string;
     endDate: string;
+    teamFilter?: string | null;
+    teamFilterUserId?: string | number | null;
   }): Promise<{
     days: Array<{
       date: string;
@@ -557,17 +586,26 @@ export class TimesheetsService {
       end.setHours(23, 59, 59, 999);
     }
 
-    const rows = await this.workLogRepo
+    const scope = await this.resolveTimesheetScope({
+      actor: params.actor,
+      teamFilter: params.teamFilter ?? "me",
+      teamFilterUserId: params.teamFilterUserId,
+    });
+
+    const qb = this.workLogRepo
       .createQueryBuilder("log")
       .select("DATE(log.started_at)", "work_date")
       .addSelect("COUNT(log.id)", "entry_count")
       .addSelect("COALESCE(SUM(log.duration_seconds), 0)", "duration_seconds")
       .where("log.is_archived = false")
-      .andWhere("log.user_id = :userId", { userId: params.userId })
       .andWhere("log.started_at >= :startDate", {
         startDate: new Date(params.startDate),
       })
-      .andWhere("log.started_at <= :endDate", { endDate: end })
+      .andWhere("log.started_at <= :endDate", { endDate: end });
+
+    this.applyScopeToLogsQuery(qb, scope);
+
+    const rows = await qb
       .groupBy("DATE(log.started_at)")
       .orderBy("DATE(log.started_at)", "ASC")
       .getRawMany<{
