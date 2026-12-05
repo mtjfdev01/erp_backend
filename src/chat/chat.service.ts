@@ -116,13 +116,14 @@ export class ChatService implements OnModuleInit {
     try {
       await this.messageRepo.manager.query(`
         ALTER TABLE chat_messages
-          ADD COLUMN IF NOT EXISTS deleted_for jsonb DEFAULT '[]'::jsonb,
-          ADD COLUMN IF NOT EXISTS deleted_for_everyone boolean DEFAULT false,
+          ADD COLUMN IF NOT EXISTS deleted_for jsonb NOT NULL DEFAULT '[]'::jsonb,
+          ADD COLUMN IF NOT EXISTS deleted_for_everyone boolean NOT NULL DEFAULT false,
           ADD COLUMN IF NOT EXISTS deleted_at timestamptz NULL,
           ADD COLUMN IF NOT EXISTS deleted_by varchar(60) NULL;
       `);
     } catch (err: any) {
-      this.logger.warn(`Could not verify message archive columns: ${err?.message}`);
+      this.logger.error(`Could not ensure message archive columns: ${err?.message}`, err?.stack);
+      throw err;
     }
   }
 
