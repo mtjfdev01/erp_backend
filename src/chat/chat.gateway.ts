@@ -31,6 +31,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   private readonly logger = new Logger(ChatGateway.name);
   private onlineUsers = new Map<string, Set<string>>(); // userId -> Set of socketIds
   private userLastSeen = new Map<string, string>(); // userId -> ISO timestamp
+  /** Devices currently able to run JS / show the chat UI (not backgrounded). */
+  private foregroundUsers = new Map<string, Set<string>>(); // userId -> Set of socketIds
 
   constructor(
     private readonly jwtService: JwtService,
@@ -112,6 +114,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
   handleDisconnect(client: Socket) {
     const userId = client.data?.userId ? String(client.data.userId) : undefined;
+    if (userId && this.foregroundUsers.has(userId)) {
+      const fg = this.foregroundUsers.get(userId)!;
+      fg.delete(client.id);
+      if (fg.size === 0) this.foregroundUsers.delete(userId);
+    }
     if (userId && this.onlineUsers.has(userId)) {
       const set = this.onlineUsers.get(userId)!;
       set.delete(client.id);
@@ -128,6 +135,31 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         });
         this.logger.log(`User ${userId} went offline. Last seen: ${lastSeen}`);
       }
+    }
+  }
+
+  @SubscribeMessage('app_visibility')
+  handleAppVisibility(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { userId?: string; state?: string },
+  ) {
+    const uid = String(data?.userId || client.data?.userId || '');
+    if (!uid) return;
+    client.data.userId = uid;
+    const state =
+      String(data?.state || '').toLowerCase() === 'background'
+        ? 'background'
+        : 'foreground';
+
+    if (state === 'foreground') {
+      if (!this.foregroundUsers.has(uid)) {
+        this.foregroundUsers.set(uid, new Set());
+      }
+      this.foregroundUsers.get(uid)!.add(client.id);
+    } else if (this.foregroundUsers.has(uid)) {
+      const set = this.foregroundUsers.get(uid)!;
+      set.delete(client.id);
+      if (set.size === 0) this.foregroundUsers.delete(uid);
     }
   }
 
@@ -401,6 +433,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
   getOnlineUserIds(): string[] {
     return Array.from(this.onlineUsers.keys());
+  }
+
+  /** Users with at least one foreground (visible) socket. */
+  getForegroundUserIds(): string[] {
+    return Array.from(this.foregroundUsers.entries())
+      .filter(([, sockets]) => sockets.size > 0)
+      .map(([userId]) => userId);
   }
 
   getLastSeenMap(): Record<string, string> {

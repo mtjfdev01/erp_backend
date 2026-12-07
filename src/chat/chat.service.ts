@@ -892,7 +892,7 @@ export class ChatService implements OnModuleInit {
     // Broadcast message and per-user unread counts to all participant personal rooms via Socket.IO
     this.chatGateway.broadcastNewMessage(dto.chatId, mapped, unreadCountsPayload, participantIdsPayload);
 
-    // Online recipients → delivered ticks; offline recipients → VAPID push
+    // Foreground → delivered ticks; background → VAPID push (+ ticks after push OK)
     this.afterMessageFanout({
       message: mapped,
       senderId,
@@ -968,22 +968,34 @@ export class ChatService implements OnModuleInit {
       .filter((id) => id && id !== senderId);
     if (!recipients.length) return;
 
-    const online = new Set(
-      (this.chatGateway.getOnlineUserIds() || []).map(String),
+    // Foreground app → socket delivery + double ticks.
+    // Background / frozen JS → VAPID push; mark delivered only after push succeeds
+    // (WhatsApp-style: device got the message even if the UI was not open).
+    const foreground = new Set(
+      (this.chatGateway.getForegroundUserIds?.() || []).map(String),
     );
-    const onlineRecipients = recipients.filter((id) => online.has(id));
-    const offlineRecipients = recipients.filter((id) => !online.has(id));
+    const foregroundRecipients = recipients.filter((id) => foreground.has(id));
+    const pushRecipients = recipients.filter((id) => !foreground.has(id));
 
     await Promise.all(
-      onlineRecipients.map((rid) =>
+      foregroundRecipients.map((rid) =>
         this.markMessageDelivered(params.message.id, rid),
       ),
     );
 
-    if (offlineRecipients.length) {
-      await this.chatPushService.notifyOfflineUsers(
-        offlineRecipients,
+    if (pushRecipients.length) {
+      const pushedUserIds = await this.chatPushService.notifyUsers(
+        pushRecipients,
         params.message.chatId,
+        {
+          title: 'ChatTask',
+          body: 'You have a new message',
+        },
+      );
+      await Promise.all(
+        (pushedUserIds || []).map((rid) =>
+          this.markMessageDelivered(params.message.id, rid),
+        ),
       );
     }
   }

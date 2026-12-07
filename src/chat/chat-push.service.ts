@@ -125,18 +125,53 @@ export class ChatPushService implements OnModuleInit {
     return { subscribed: false };
   }
 
-  async notifyOfflineUsers(userIds: string[], chatId: string): Promise<void> {
-    if (!this.isVapidConfigured || userIds.length === 0) return;
+  async notifyOfflineUsers(userIds: string[], chatId: string): Promise<string[]> {
+    return this.notifyUsers(userIds, chatId);
+  }
 
+  /**
+   * Send VAPID push to the given users.
+   * @returns userIds that received at least one successful push (device delivery).
+   */
+  async notifyUsers(
+    userIds: string[],
+    chatId: string,
+    options?: { title?: string; body?: string },
+  ): Promise<string[]> {
+    if (!this.isVapidConfigured || userIds.length === 0) return [];
+
+    const uniqueUserIds = [...new Set(userIds.map(String))];
     const subscriptions = await this.subscriptionRepo.find({
-      where: { user_id: In([...new Set(userIds.map(String))]) },
+      where: { user_id: In(uniqueUserIds) },
     });
+    if (!subscriptions.length) {
+      this.logger.warn(
+        `No push subscriptions for users [${uniqueUserIds.join(', ')}] on chat ${chatId}`,
+      );
+      return [];
+    }
+
+    const appOrigin = (
+      process.env.CHAT_APP_URL ||
+      process.env.CHATTASK_URL ||
+      process.env.FRONTEND_URL ||
+      ''
+    ).replace(/\/$/, '');
+    const iconPath = '/icons/mtjf-logo-192.png';
+    const iconUrl = appOrigin ? `${appOrigin}${iconPath}` : iconPath;
+
     const payload = JSON.stringify({
-      title: 'ChatTask',
-      body: 'You have a new message',
+      title: options?.title || 'ChatTask',
+      body: options?.body || 'You have a new message',
       chatId,
       tab: 'chats',
+      tag: `chat-${chatId}`,
+      icon: iconUrl,
+      badge: iconUrl,
+      url: `/?tab=chats&chatId=${encodeURIComponent(chatId)}`,
     });
+
+    const deliveredUserIds = new Set<string>();
 
     await Promise.all(
       subscriptions.map(async (subscription) => {
@@ -152,6 +187,7 @@ export class ChatPushService implements OnModuleInit {
             payload,
             { TTL: 60 * 60, urgency: 'high' },
           );
+          deliveredUserIds.add(String(subscription.user_id));
         } catch (error) {
           const statusCode = (error as { statusCode?: number })?.statusCode;
           if (statusCode === 404 || statusCode === 410) {
@@ -167,6 +203,8 @@ export class ChatPushService implements OnModuleInit {
         }
       }),
     );
+
+    return Array.from(deliveredUserIds);
   }
 
   private assertAuthenticatedUser(userId: string) {
