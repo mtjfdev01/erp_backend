@@ -1,12 +1,18 @@
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { TasksService } from "./tasks.service";
-import { Task, TaskPriority, TaskStatus, TaskWorkflowType } from "./entities/task.entity";
-import { TaskSubtask } from "./entities/task-subtask.entity";
+import {
+  Task,
+  TaskPriority,
+  TaskStatus,
+  TaskWorkflowType,
+} from "./entities/task.entity";
 import { User, UserRole, Department } from "../users/user.entity";
 
 describe("TasksService Subtasking Mechanism", () => {
   let service: Partial<TasksService>;
   let mockTaskRepo: any;
+  let mockAttachmentRepo: any;
+  let mockDueReminderRepo: any;
   let mockTaskSubtaskRepo: any;
   let mockActivityRepo: any;
 
@@ -40,9 +46,19 @@ describe("TasksService Subtasking Mechanism", () => {
       update: jest.fn().mockResolvedValue(true),
       delete: jest.fn().mockResolvedValue({ affected: 1 }),
     };
+    mockAttachmentRepo = {
+      findOne: jest.fn(),
+      remove: jest.fn().mockResolvedValue(true),
+    };
+    mockDueReminderRepo = {
+      create: jest.fn((reminder) => reminder),
+      save: jest.fn((reminder) => Promise.resolve(reminder)),
+    };
     mockTaskSubtaskRepo = {
       create: jest.fn((dto) => ({ ...dto, id: 100 })),
-      save: jest.fn((subtask) => Promise.resolve({ ...subtask, id: subtask.id || 100 })),
+      save: jest.fn((subtask) =>
+        Promise.resolve({ ...subtask, id: subtask.id || 100 }),
+      ),
       findOne: jest.fn(),
       find: jest.fn(),
       count: jest.fn(),
@@ -55,14 +71,14 @@ describe("TasksService Subtasking Mechanism", () => {
 
     service = new TasksService(
       mockTaskRepo,
-      {} as any,
+      mockAttachmentRepo,
       {} as any,
       mockActivityRepo,
       {} as any,
       {} as any,
       {} as any,
       {} as any,
-      {} as any,
+      mockDueReminderRepo,
       {} as any,
       mockTaskSubtaskRepo,
       {} as any,
@@ -79,8 +95,12 @@ describe("TasksService Subtasking Mechanism", () => {
       canComplete: true,
       canView: true,
     });
-    jest.spyOn(service as any, "assertTaskMutationAllowed").mockReturnValue(true);
-    jest.spyOn(service as any, "deleteDueRemindersForTask").mockResolvedValue(true);
+    jest
+      .spyOn(service as any, "assertTaskMutationAllowed")
+      .mockReturnValue(true);
+    jest
+      .spyOn(service as any, "deleteDueRemindersForTask")
+      .mockResolvedValue(true);
   });
 
   describe("Subtask Creation & Max Depth 4", () => {
@@ -248,7 +268,10 @@ describe("TasksService Subtasking Mechanism", () => {
           taskWithIncompleteSubtasks,
           TaskStatus.COMPLETED,
           mockAdmin,
-          { admin_override: true, reason: "Urgent completion approved by super admin" },
+          {
+            admin_override: true,
+            reason: "Urgent completion approved by super admin",
+          },
         );
       }).not.toThrow();
     });
@@ -301,7 +324,11 @@ describe("TasksService Subtasking Mechanism", () => {
         .mockResolvedValueOnce(0) // total count
         .mockResolvedValueOnce(0); // completed count
 
-      const result = await (service as TasksService).deleteSubtask(10, 71, mockUser);
+      const result = await (service as TasksService).deleteSubtask(
+        10,
+        71,
+        mockUser,
+      );
       expect(result.deleted).toBe(true);
       expect(mockTaskSubtaskRepo.delete).toHaveBeenCalledWith(71);
     });
@@ -644,8 +671,7 @@ describe("TasksService Subtasking Mechanism", () => {
         10,
         89,
         {
-          last_progress_notes:
-            "Completed one item. [indices:0][ownership:0=2]",
+          last_progress_notes: "Completed one item. [indices:0][ownership:0=2]",
         },
         mockAssigneeOnly,
       );
@@ -728,7 +754,10 @@ describe("TasksService Subtasking Mechanism", () => {
       await expect(
         (service as TasksService).updateProgress(
           "subtask-93",
-          { progress: 100, notes: "Complete: 1 of 1 [indices:0][ownership:0=3]" },
+          {
+            progress: 100,
+            notes: "Complete: 1 of 1 [indices:0][ownership:0=3]",
+          },
           {
             id: 3,
             role: UserRole.USER,
@@ -772,6 +801,102 @@ describe("TasksService Subtasking Mechanism", () => {
           unlistedApprover,
         ),
       ).rejects.toThrow(ForbiddenException);
+    });
+  });
+
+  describe("Task Attachment Removal Permissions", () => {
+    // Verify removal follows the uploader ID regardless of task role.
+    it("allows an assignee to remove their own attachment", async () => {
+      const assignee = {
+        id: 2,
+        role: UserRole.USER,
+        department: Department.STORE,
+      } as User;
+      const task = { ...mockTask, assigned_user_ids: [2] };
+      const attachment = {
+        id: 20,
+        task,
+        uploaded_by: { id: 2 },
+        file_url: "https://example.test/attachment.pdf",
+        file_name: "attachment.pdf",
+      };
+      jest.spyOn(service as any, "findOne").mockResolvedValue(task);
+      mockAttachmentRepo.findOne.mockResolvedValue(attachment);
+      jest.spyOn(service as any, "logActivity").mockResolvedValue(undefined);
+
+      await expect(
+        (service as TasksService).removeAttachment(10, 20, assignee),
+      ).resolves.toEqual({ deleted: true });
+
+      expect(mockAttachmentRepo.remove).toHaveBeenCalledWith(attachment);
+    });
+
+    it("rejects a task creator or admin trying to remove another user's attachment", async () => {
+      const task = { ...mockTask };
+      const attachment = {
+        id: 21,
+        task,
+        uploaded_by: { id: 2 },
+        file_url: "https://example.test/attachment.pdf",
+        file_name: "attachment.pdf",
+      };
+      jest.spyOn(service as any, "findOne").mockResolvedValue(task);
+      mockAttachmentRepo.findOne.mockResolvedValue(attachment);
+
+      await expect(
+        (service as TasksService).removeAttachment(10, 21, mockAdmin),
+      ).rejects.toThrow(ForbiddenException);
+
+      expect(mockAttachmentRepo.remove).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Task Due Reminder Date Handling", () => {
+    it("creates a reminder using the selected date from the task view form", async () => {
+      const remindOnDate = new Date(Date.now() + 10 * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
+      const dueDate = new Date(Date.now() + 11 * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
+      const task = {
+        ...mockTask,
+        due_date: dueDate,
+        assigned_user_ids: [mockUser.id],
+      };
+      jest.spyOn(service as any, "findOne").mockResolvedValue(task);
+
+      await (service as TasksService).createDueReminder(
+        task.id,
+        { remind_on_date: remindOnDate, remind_at_hour: 10 },
+        mockUser,
+      );
+
+      expect(mockDueReminderRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          remind_on_date: remindOnDate,
+          offset_days: 1,
+          remind_at_hour: 10,
+        }),
+      );
+    });
+
+    it("rejects malformed reminder dates instead of throwing a date RangeError", async () => {
+      const task = {
+        ...mockTask,
+        due_date: "2026-12-10",
+        assigned_user_ids: [mockUser.id],
+      };
+      jest.spyOn(service as any, "findOne").mockResolvedValue(task);
+
+      await expect(
+        (service as TasksService).createDueReminder(
+          task.id,
+          { remind_on_date: "not-a-date", remind_at_hour: 10 },
+          mockUser,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(mockDueReminderRepo.create).not.toHaveBeenCalled();
     });
   });
 });

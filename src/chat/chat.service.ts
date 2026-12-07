@@ -17,6 +17,7 @@ import { ConversationKeyBundleEntity } from './entities/conversation-key-bundle.
 import { CreateChatMessageDto, ReactMessageDto } from './dto/create-message.dto';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { ChatGateway } from './chat.gateway';
+import { ChatPushService } from './chat-push.service';
 
 @Injectable()
 export class ChatService implements OnModuleInit {
@@ -105,6 +106,7 @@ export class ChatService implements OnModuleInit {
     private readonly keyBundleRepo: Repository<ConversationKeyBundleEntity>,
     @Inject(forwardRef(() => ChatGateway))
     private readonly chatGateway: ChatGateway,
+    private readonly chatPushService: ChatPushService,
   ) {}
 
   async onModuleInit() {
@@ -870,6 +872,13 @@ export class ChatService implements OnModuleInit {
     const mapped = this.mapMessage(saved);
     // Broadcast message and per-user unread counts to all participant personal rooms via Socket.IO
     this.chatGateway.broadcastNewMessage(dto.chatId, mapped, unreadCountsPayload, participantIdsPayload);
+    const onlineUsers = new Set(this.chatGateway.getOnlineUserIds());
+    const offlineRecipients = participantIdsPayload.filter(
+      (participantId) => participantId !== String(senderId) && !onlineUsers.has(participantId),
+    );
+    this.chatPushService.notifyOfflineUsers(offlineRecipients, dto.chatId).catch((error) => {
+      this.logger.warn(`Could not send offline push notifications for chat ${dto.chatId}: ${error?.message}`);
+    });
     this.invalidateCache();
     return mapped;
   }

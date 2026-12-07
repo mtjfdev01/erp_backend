@@ -55,6 +55,7 @@ import { CreateTaskDueReminderDto } from "./dto/create-task-due-reminder.dto";
 import { RequestDueDateExtensionDto } from "./dto/request-due-date-extension.dto";
 import { ReviewDueDateExtensionDto } from "./dto/review-due-date-extension.dto";
 import {
+  computeReminderOffsetDays,
   computeRemindOnDate,
   dueDateToPktDateString,
   formatDateOnlyPkt,
@@ -5446,17 +5447,10 @@ export class TasksService implements OnModuleInit {
         throw new NotFoundException("Attachment not found for this task");
       }
 
-      const currentUserId = Number(currentUser.id);
-      const taskCreatorId = Number(task.created_by_id);
-      const isAssignee = Array.isArray(task.assigned_user_ids) &&
-        task.assigned_user_ids.some((userId) => Number(userId) === currentUserId);
-      if (
-        isAssignee &&
-        currentUserId !== taskCreatorId &&
-        Number(attachment.uploaded_by?.id) === taskCreatorId
-      ) {
+      // Attachment ownership, not task role, determines who may remove it.
+      if (Number(attachment.uploaded_by?.id) !== Number(currentUser.id)) {
         throw new ForbiddenException(
-          "Assignees cannot remove attachments added by the task creator",
+          "You can only remove attachments you uploaded",
         );
       }
 
@@ -6619,7 +6613,43 @@ export class TasksService implements OnModuleInit {
       );
     }
 
-    const remindOnDate = computeRemindOnDate(task.due_date, dto.offset_days);
+    let remindOnDate: string;
+    let offsetDays: number;
+    if (dto.remind_on_date !== undefined) {
+      const computedOffset = computeReminderOffsetDays(
+        task.due_date,
+        dto.remind_on_date,
+      );
+      if (computedOffset === null) {
+        throw new BadRequestException(
+          "remind_on_date must be a valid YYYY-MM-DD date",
+        );
+      }
+      remindOnDate = dto.remind_on_date;
+      // The selected date controls scheduling; the offset is retained for email wording.
+      offsetDays = computedOffset;
+    } else if (
+      Number.isInteger(dto.offset_days) &&
+      dto.offset_days >= 0 &&
+      dto.offset_days <= 365
+    ) {
+      offsetDays = dto.offset_days;
+      remindOnDate = computeRemindOnDate(task.due_date, offsetDays);
+    } else {
+      throw new BadRequestException(
+        "Provide a valid remind_on_date or offset_days",
+      );
+    }
+
+    if (
+      !Number.isInteger(dto.remind_at_hour) ||
+      dto.remind_at_hour < 0 ||
+      dto.remind_at_hour > 23
+    ) {
+      throw new BadRequestException(
+        "remind_at_hour must be an integer from 0 to 23",
+      );
+    }
     if (isReminderSlotInPast(remindOnDate, dto.remind_at_hour)) {
       throw new BadRequestException(
         "Reminder date and time must be in the future (Pakistan time)",
@@ -6629,7 +6659,7 @@ export class TasksService implements OnModuleInit {
     const reminder = this.dueReminderRepo.create({
       task_id: task.id,
       user_id: Number(currentUser.id),
-      offset_days: dto.offset_days,
+      offset_days: offsetDays,
       remind_on_date: remindOnDate,
       remind_at_hour: dto.remind_at_hour,
       created_by: currentUser,

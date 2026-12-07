@@ -1730,8 +1730,13 @@ export class EmailService implements OnModuleInit {
         user.email;
 
       let duePhrase = `due in ${offsetDays} days`;
-      if (offsetDays === 0) duePhrase = "due today";
-      else if (offsetDays === 1) duePhrase = "due tomorrow";
+      if (offsetDays < 0) {
+        duePhrase = `overdue by ${Math.abs(offsetDays)} days`;
+      } else if (offsetDays === 0) {
+        duePhrase = "due today";
+      } else if (offsetDays === 1) {
+        duePhrase = "due tomorrow";
+      }
 
       const result = await this.resend.emails.send({
         from: `${senderName} <${fromEmail}>`,
