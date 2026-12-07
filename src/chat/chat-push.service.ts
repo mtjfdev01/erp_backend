@@ -33,9 +33,13 @@ export class ChatPushService implements OnModuleInit {
   ) {}
 
   onModuleInit() {
-    const publicKey = process.env.VAPID_PUBLIC_KEY?.trim();
-    const privateKey = process.env.VAPID_PRIVATE_KEY?.trim();
-    const subject = process.env.VAPID_SUBJECT?.trim();
+    // Strip wrapping quotes — Railway/Vercel UI sometimes stores "value" literally.
+    const stripQuotes = (value?: string | null) =>
+      (value || '').trim().replace(/^['"]|['"]$/g, '');
+
+    const publicKey = stripQuotes(process.env.VAPID_PUBLIC_KEY);
+    const privateKey = stripQuotes(process.env.VAPID_PRIVATE_KEY);
+    let subject = stripQuotes(process.env.VAPID_SUBJECT);
 
     const missing: string[] = [];
     if (!publicKey) missing.push('VAPID_PUBLIC_KEY');
@@ -55,9 +59,22 @@ export class ChatPushService implements OnModuleInit {
       return;
     }
 
+    // web-push requires a mailto: or https: URL, not a bare email.
+    if (subject && !/^(mailto:|https:)/i.test(subject) && subject.includes('@')) {
+      subject = `mailto:${subject}`;
+    }
+
+    // Real VAPID keys are long base64url strings (~87 / ~43 chars), not short placeholders.
+    if (publicKey.length < 80 || privateKey.length < 40) {
+      this.vapidConfigError =
+        'VAPID keys look invalid (too short). Generate a real pair with `npx web-push generate-vapid-keys` and set those on Railway — placeholders like "22143r" will not work.';
+      this.logger.error(this.vapidConfigError);
+      return;
+    }
+
     try {
-      webPush.setVapidDetails(subject!, publicKey!, privateKey!);
-      this.vapidPublicKey = publicKey!;
+      webPush.setVapidDetails(subject, publicKey, privateKey);
+      this.vapidPublicKey = publicKey;
       this.isVapidConfigured = true;
       this.vapidConfigError = null;
       this.logger.log('Web Push is configured.');
