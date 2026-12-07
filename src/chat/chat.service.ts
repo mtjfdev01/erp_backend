@@ -479,7 +479,7 @@ export class ChatService implements OnModuleInit {
         .take(limit)
         .getMany();
 
-      // Automatically mark messages delivered to this user
+      // Automatically mark messages delivered to this user and notify senders
       const nowIso = new Date().toISOString();
       const updatedMessagesToSave: ChatMessageEntity[] = [];
       for (const msg of messages) {
@@ -496,9 +496,28 @@ export class ChatService implements OnModuleInit {
         }
       }
       if (updatedMessagesToSave.length > 0) {
-        this.messageRepo.save(updatedMessagesToSave).catch((err) => {
-          this.logger.warn(`Could not save auto-delivered statuses: ${err}`);
-        });
+        this.messageRepo
+          .save(updatedMessagesToSave)
+          .then(() => {
+            const byChat = new Map<string, string[]>();
+            for (const msg of updatedMessagesToSave) {
+              const cid = String(msg.chat_id || msg.conversation_id || '');
+              if (!cid) continue;
+              if (!byChat.has(cid)) byChat.set(cid, []);
+              byChat.get(cid)!.push(msg.id);
+            }
+            for (const [cid, ids] of byChat.entries()) {
+              this.chatGateway.broadcastReceiptUpdate(cid, {
+                status: 'delivered',
+                userId: String(userId),
+                timestamp: nowIso,
+                messageIds: ids,
+              });
+            }
+          })
+          .catch((err) => {
+            this.logger.warn(`Could not save auto-delivered statuses: ${err}`);
+          });
       }
 
       return messages
@@ -872,15 +891,101 @@ export class ChatService implements OnModuleInit {
     const mapped = this.mapMessage(saved);
     // Broadcast message and per-user unread counts to all participant personal rooms via Socket.IO
     this.chatGateway.broadcastNewMessage(dto.chatId, mapped, unreadCountsPayload, participantIdsPayload);
-    const onlineUsers = new Set(this.chatGateway.getOnlineUserIds());
-    const offlineRecipients = participantIdsPayload.filter(
-      (participantId) => participantId !== String(senderId) && !onlineUsers.has(participantId),
-    );
-    this.chatPushService.notifyOfflineUsers(offlineRecipients, dto.chatId).catch((error) => {
-      this.logger.warn(`Could not send offline push notifications for chat ${dto.chatId}: ${error?.message}`);
+
+    // Online recipients → delivered ticks; offline recipients → VAPID push
+    this.afterMessageFanout({
+      message: mapped,
+      senderId,
+      participantIds: participantIdsPayload,
+    }).catch((err) => {
+      this.logger.warn(`afterMessageFanout failed: ${err?.message || err}`);
     });
+
     this.invalidateCache();
     return mapped;
+  }
+
+  /**
+   * Mark a single message delivered for one recipient and emit receipt_update with messageId.
+   */
+  async markMessageDelivered(messageId: string, userId: string): Promise<boolean> {
+    if (!messageId || !userId) return false;
+    const msg = await this.messageRepo.findOne({ where: { id: messageId } });
+    if (!msg) return false;
+    if (String(msg.sender_id) === String(userId)) return false;
+
+    const nowIso = new Date().toISOString();
+    const deliveredTo = { ...(msg.delivered_to || {}) };
+    if (deliveredTo[userId]) {
+      return false;
+    }
+    deliveredTo[userId] = nowIso;
+    msg.delivered_to = deliveredTo;
+
+    const conv = await this.conversationRepo
+      .createQueryBuilder('c')
+      .select(['c.id', 'c.participant_ids', 'c.last_message'])
+      .where('c.id = :id', { id: msg.chat_id })
+      .getOne();
+    const participants = conv?.participant_ids || [];
+    const otherParticipants = participants.filter((p) => String(p) !== String(msg.sender_id));
+    const allDelivered =
+      otherParticipants.length === 0 ||
+      otherParticipants.every((p) => Boolean(deliveredTo[String(p)]));
+
+    if (allDelivered && msg.status !== 'read') {
+      msg.status = 'delivered';
+      msg.delivery_status = 'delivered';
+    }
+
+    await this.messageRepo.save(msg);
+
+    if (conv?.last_message && String(conv.last_message.senderId) !== String(userId)) {
+      if (conv.last_message.status !== 'read') {
+        conv.last_message = { ...conv.last_message, status: 'delivered' };
+        await this.conversationRepo.save(conv);
+      }
+    }
+
+    this.chatGateway.broadcastReceiptUpdate(msg.chat_id, {
+      messageId: msg.id,
+      messageIds: [msg.id],
+      status: 'delivered',
+      userId: String(userId),
+      timestamp: nowIso,
+    });
+    return true;
+  }
+
+  private async afterMessageFanout(params: {
+    message: any;
+    senderId: string;
+    participantIds: string[];
+  }) {
+    const senderId = String(params.senderId);
+    const recipients = (params.participantIds || [])
+      .map(String)
+      .filter((id) => id && id !== senderId);
+    if (!recipients.length) return;
+
+    const online = new Set(
+      (this.chatGateway.getOnlineUserIds() || []).map(String),
+    );
+    const onlineRecipients = recipients.filter((id) => online.has(id));
+    const offlineRecipients = recipients.filter((id) => !online.has(id));
+
+    await Promise.all(
+      onlineRecipients.map((rid) =>
+        this.markMessageDelivered(params.message.id, rid),
+      ),
+    );
+
+    if (offlineRecipients.length) {
+      await this.chatPushService.notifyOfflineUsers(
+        offlineRecipients,
+        params.message.chatId,
+      );
+    }
   }
 
   // --- E2EE Key Management ---
@@ -1138,6 +1243,7 @@ export class ChatService implements OnModuleInit {
       status: 'delivered',
       userId,
       timestamp: nowIso,
+      messageIds: toUpdate.map((m) => m.id),
     });
 
     return { success: true, conversationId, deliveredCount: toUpdate.length };
@@ -1249,6 +1355,7 @@ export class ChatService implements OnModuleInit {
       status: 'read',
       userId,
       timestamp: nowIso,
+      messageIds: toUpdate.map((m) => m.id),
     });
 
     if (conv) {

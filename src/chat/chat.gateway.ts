@@ -334,11 +334,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
   broadcastReceiptUpdate(
     conversationId: string,
-    payload: { conversationId?: string; chatId?: string; messageId?: string; status: string; userId: string; timestamp: string }
+    payload: {
+      conversationId?: string;
+      chatId?: string;
+      messageId?: string;
+      messageIds?: string[];
+      status: string;
+      userId: string;
+      timestamp: string;
+    },
   ) {
     if (this.server) {
       const fullPayload = { conversationId, chatId: conversationId, ...payload };
       this.server.to(conversationId).emit('receipt_update', fullPayload);
+      // Also notify sender personal rooms so ticks update outside the open chat
       this.server.emit('receipt_update', fullPayload);
     }
   }

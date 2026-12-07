@@ -31,6 +31,7 @@ describe('ChatService.linkMessageToTask', () => {
       {} as any,
       {} as any,
       {} as any,
+      { sendToUser: jest.fn().mockResolvedValue(0) } as any,
     );
     messageRepo.findOne.mockResolvedValue({ ...message });
     messageRepo.save.mockImplementation(async (saved) => saved);

@@ -35,7 +35,7 @@ export class ChatMessageEntity {
   @Column({ type: 'varchar', length: 30, default: 'text' })
   type: string;
 
-  @Column({ type: 'varchar', length: 20, default: 'delivered' })
+  @Column({ type: 'varchar', length: 20, default: 'sent' })
   status: string;
 
   @Column({ type: 'varchar', length: 30, nullable: true })
