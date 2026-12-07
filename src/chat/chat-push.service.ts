@@ -1,0 +1,177 @@
+import { createHash } from 'crypto';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  OnModuleInit,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import * as webPush from 'web-push';
+import { In, Repository } from 'typeorm';
+import { ChatPushSubscriptionEntity } from './entities/chat-push-subscription.entity';
+
+interface PushSubscriptionDto {
+  endpoint?: string;
+  keys?: {
+    p256dh?: string;
+    auth?: string;
+  };
+}
+
+@Injectable()
+export class ChatPushService implements OnModuleInit {
+  private readonly logger = new Logger(ChatPushService.name);
+  private vapidPublicKey: string | null = null;
+  private isVapidConfigured = false;
+
+  constructor(
+    @InjectRepository(ChatPushSubscriptionEntity)
+    private readonly subscriptionRepo: Repository<ChatPushSubscriptionEntity>,
+  ) {}
+
+  onModuleInit() {
+    const publicKey = process.env.VAPID_PUBLIC_KEY?.trim();
+    const privateKey = process.env.VAPID_PRIVATE_KEY?.trim();
+    const subject = process.env.VAPID_SUBJECT?.trim();
+
+    if (!publicKey && !privateKey) {
+      this.logger.warn('Web Push is disabled: VAPID keys are not configured.');
+      return;
+    }
+
+    if (!publicKey || !privateKey || !subject) {
+      this.logger.error('Web Push requires VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT.');
+      return;
+    }
+
+    try {
+      webPush.setVapidDetails(subject, publicKey, privateKey);
+      this.vapidPublicKey = publicKey;
+      this.isVapidConfigured = true;
+      this.logger.log('Web Push is configured.');
+    } catch (error) {
+      this.logger.error(
+        `Could not configure Web Push: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  async getStatus(userId: string, endpoint?: string) {
+    this.assertAuthenticatedUser(userId);
+    const subscribed = endpoint
+      ? (await this.subscriptionRepo.count({
+          where: { user_id: String(userId), endpoint },
+        })) > 0
+      : false;
+
+    return {
+      enabled: this.isVapidConfigured,
+      publicKey: this.vapidPublicKey,
+      subscribed,
+    };
+  }
+
+  async subscribe(userId: string, dto: PushSubscriptionDto) {
+    this.assertAuthenticatedUser(userId);
+    if (!this.isVapidConfigured) {
+      throw new ServiceUnavailableException('Push notifications are not configured on the server.');
+    }
+
+    const endpoint = dto?.endpoint?.trim();
+    const p256dh = dto?.keys?.p256dh?.trim();
+    const auth = dto?.keys?.auth?.trim();
+    if (!endpoint || !p256dh || !auth) {
+      throw new BadRequestException('A valid push subscription is required.');
+    }
+
+    let parsedEndpoint: URL;
+    try {
+      parsedEndpoint = new URL(endpoint);
+    } catch {
+      throw new BadRequestException('The push endpoint is invalid.');
+    }
+    if (parsedEndpoint.protocol !== 'https:') {
+      throw new BadRequestException('The push endpoint must use HTTPS.');
+    }
+
+    const id = createHash('sha256').update(endpoint).digest('hex');
+    await this.subscriptionRepo.save({
+      id,
+      user_id: String(userId),
+      endpoint,
+      p256dh,
+      auth,
+    });
+
+    return { subscribed: true };
+  }
+
+  async unsubscribe(userId: string, endpoint?: string) {
+    this.assertAuthenticatedUser(userId);
+    const normalizedEndpoint = endpoint?.trim();
+    if (!normalizedEndpoint) {
+      await this.subscriptionRepo.delete({ user_id: String(userId) });
+      return { subscribed: false };
+    }
+
+    const id = createHash('sha256').update(normalizedEndpoint).digest('hex');
+    await this.subscriptionRepo.delete({
+      id,
+      user_id: String(userId),
+    });
+
+    return { subscribed: false };
+  }
+
+  async notifyOfflineUsers(userIds: string[], chatId: string): Promise<void> {
+    if (!this.isVapidConfigured || userIds.length === 0) return;
+
+    const subscriptions = await this.subscriptionRepo.find({
+      where: { user_id: In([...new Set(userIds.map(String))]) },
+    });
+    const payload = JSON.stringify({
+      title: 'ChatTask',
+      body: 'You have a new message',
+      chatId,
+      tab: 'chats',
+    });
+
+    await Promise.all(
+      subscriptions.map(async (subscription) => {
+        try {
+          await webPush.sendNotification(
+            {
+              endpoint: subscription.endpoint,
+              keys: {
+                p256dh: subscription.p256dh,
+                auth: subscription.auth,
+              },
+            },
+            payload,
+            { TTL: 60 * 60, urgency: 'high' },
+          );
+        } catch (error) {
+          const statusCode = (error as { statusCode?: number })?.statusCode;
+          if (statusCode === 404 || statusCode === 410) {
+            await this.subscriptionRepo.delete({ id: subscription.id });
+            this.logger.log(`Removed expired push subscription ${subscription.id}.`);
+          } else {
+            this.logger.warn(
+              `Could not send push notification to subscription ${subscription.id}: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
+        }
+      }),
+    );
+  }
+
+  private assertAuthenticatedUser(userId: string) {
+    if (!userId || String(userId) === '-1') {
+      throw new ForbiddenException('Authentication is required for push notifications.');
+    }
+  }
+}

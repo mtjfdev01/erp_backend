@@ -1,10 +1,15 @@
-import { IsInt, Max, Min } from "class-validator";
+import { IsDateString, IsInt, IsOptional, Max, Min } from "class-validator";
 
 export class CreateTaskDueReminderDto {
+  @IsOptional()
+  @IsDateString()
+  remind_on_date?: string;
+
+  @IsOptional()
   @IsInt()
   @Min(0)
   @Max(365)
-  offset_days: number;
+  offset_days?: number;
 
   @IsInt()
   @Min(0)

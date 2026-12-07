@@ -25,6 +25,35 @@ export function dueDateToPktDateString(dueDate: Date | string): string {
   return formatDateOnlyPkt(dueDate);
 }
 
+export function computeReminderOffsetDays(
+  dueDate: Date | string,
+  remindOnDate: string,
+): number | null {
+  if (dueDate instanceof Date && !Number.isFinite(dueDate.getTime())) {
+    return null;
+  }
+
+  const dateToUtcDay = (date: string): number | null => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+    const [year, month, day] = date.split("-").map(Number);
+    const timestamp = Date.UTC(year, month - 1, day);
+    const parsed = new Date(timestamp);
+    if (
+      parsed.getUTCFullYear() !== year ||
+      parsed.getUTCMonth() !== month - 1 ||
+      parsed.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return timestamp;
+  };
+
+  const dueTimestamp = dateToUtcDay(dueDateToPktDateString(dueDate));
+  const remindTimestamp = dateToUtcDay(remindOnDate);
+  if (dueTimestamp === null || remindTimestamp === null) return null;
+  return (dueTimestamp - remindTimestamp) / 86_400_000;
+}
+
 /** Calendar date offset_days before due date (PKT calendar days). */
 export function computeRemindOnDate(
   dueDate: Date | string,
