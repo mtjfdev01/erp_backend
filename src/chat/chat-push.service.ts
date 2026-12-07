@@ -25,6 +25,7 @@ export class ChatPushService implements OnModuleInit {
   private readonly logger = new Logger(ChatPushService.name);
   private vapidPublicKey: string | null = null;
   private isVapidConfigured = false;
+  private vapidConfigError: string | null = null;
 
   constructor(
     @InjectRepository(ChatPushSubscriptionEntity)
@@ -36,25 +37,35 @@ export class ChatPushService implements OnModuleInit {
     const privateKey = process.env.VAPID_PRIVATE_KEY?.trim();
     const subject = process.env.VAPID_SUBJECT?.trim();
 
-    if (!publicKey && !privateKey) {
-      this.logger.warn('Web Push is disabled: VAPID keys are not configured.');
+    const missing: string[] = [];
+    if (!publicKey) missing.push('VAPID_PUBLIC_KEY');
+    if (!privateKey) missing.push('VAPID_PRIVATE_KEY');
+    if (!subject) missing.push('VAPID_SUBJECT');
+
+    if (missing.length === 3) {
+      this.vapidConfigError =
+        'Web Push is disabled: set VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT on the DDR server.';
+      this.logger.warn(this.vapidConfigError);
       return;
     }
 
-    if (!publicKey || !privateKey || !subject) {
-      this.logger.error('Web Push requires VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT.');
+    if (missing.length) {
+      this.vapidConfigError = `Web Push is incomplete: missing ${missing.join(', ')} on the DDR server.`;
+      this.logger.error(this.vapidConfigError);
       return;
     }
 
     try {
-      webPush.setVapidDetails(subject, publicKey, privateKey);
-      this.vapidPublicKey = publicKey;
+      webPush.setVapidDetails(subject!, publicKey!, privateKey!);
+      this.vapidPublicKey = publicKey!;
       this.isVapidConfigured = true;
+      this.vapidConfigError = null;
       this.logger.log('Web Push is configured.');
     } catch (error) {
-      this.logger.error(
-        `Could not configure Web Push: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      this.vapidConfigError = `Could not configure Web Push: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+      this.logger.error(this.vapidConfigError);
     }
   }
 
@@ -70,6 +81,7 @@ export class ChatPushService implements OnModuleInit {
       enabled: this.isVapidConfigured,
       publicKey: this.vapidPublicKey,
       subscribed,
+      error: this.isVapidConfigured ? null : this.vapidConfigError,
     };
   }
 
