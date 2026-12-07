@@ -165,7 +165,14 @@ export class ChatPushService implements OnModuleInit {
   async notifyUsers(
     userIds: string[],
     chatId: string,
-    options?: { title?: string; body?: string },
+    options?: {
+      title?: string;
+      body?: string;
+      tag?: string;
+      messageId?: string;
+      /** Per-user total unread counts for home-screen app badge */
+      badgeByUserId?: Record<string, number>;
+    },
   ): Promise<string[]> {
     if (!this.isVapidConfigured || userIds.length === 0) return [];
 
@@ -188,22 +195,32 @@ export class ChatPushService implements OnModuleInit {
     ).replace(/\/$/, '');
     const iconPath = '/icons/mtjf-logo-192.png';
     const iconUrl = appOrigin ? `${appOrigin}${iconPath}` : iconPath;
-
-    const payload = JSON.stringify({
-      title: options?.title || 'ChatTask',
-      body: options?.body || 'You have a new message',
-      chatId,
-      tab: 'chats',
-      tag: `chat-${chatId}`,
-      icon: iconUrl,
-      badge: iconUrl,
-      url: `/?tab=chats&chatId=${encodeURIComponent(chatId)}`,
-    });
+    const messageId = options?.messageId ? String(options.messageId) : '';
+    // Unique tag per message so each push stacks as its own notification
+    const tag =
+      options?.tag ||
+      (messageId ? `chat-${chatId}-msg-${messageId}` : `chat-${chatId}-${Date.now()}`);
 
     const deliveredUserIds = new Set<string>();
 
     await Promise.all(
       subscriptions.map(async (subscription) => {
+        const uid = String(subscription.user_id);
+        const badgeCount = options?.badgeByUserId?.[uid];
+        const payload = JSON.stringify({
+          title: options?.title || 'ChatTask',
+          body: options?.body || 'You have a new message',
+          chatId,
+          messageId: messageId || null,
+          tab: 'chats',
+          tag,
+          renotify: true,
+          icon: iconUrl,
+          badge: iconUrl,
+          badgeCount: typeof badgeCount === 'number' ? badgeCount : undefined,
+          url: `/?tab=chats&chatId=${encodeURIComponent(chatId)}`,
+        });
+
         try {
           await webPush.sendNotification(
             {
@@ -216,7 +233,7 @@ export class ChatPushService implements OnModuleInit {
             payload,
             { TTL: 60 * 60, urgency: 'high' },
           );
-          deliveredUserIds.add(String(subscription.user_id));
+          deliveredUserIds.add(uid);
         } catch (error) {
           const statusCode = (error as { statusCode?: number })?.statusCode;
           if (statusCode === 404 || statusCode === 410) {

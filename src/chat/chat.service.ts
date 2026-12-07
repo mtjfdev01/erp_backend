@@ -957,6 +957,58 @@ export class ChatService implements OnModuleInit {
     return true;
   }
 
+  private async resolveSenderDisplayName(senderId: string): Promise<string> {
+    try {
+      const rows = await this.messageRepo.manager.query(
+        `SELECT name, email FROM users WHERE id::text = $1 LIMIT 1`,
+        [String(senderId)],
+      );
+      const row = rows?.[0];
+      if (row?.name && String(row.name).trim()) return String(row.name).trim();
+      if (row?.email) return String(row.email).split('@')[0];
+    } catch {
+      // fall through
+    }
+    return 'Someone';
+  }
+
+  private buildPushPreview(message: any, senderName: string): { title: string; body: string } {
+    const type = String(message?.type || 'text').toLowerCase();
+    const isVoice =
+      type === 'voice' ||
+      type === 'audio' ||
+      Boolean(message?.voiceDuration) ||
+      Boolean(message?.voice_duration);
+    const isEncrypted =
+      Boolean(message?.isEncrypted) ||
+      (typeof message?.text === 'string' && message.text.startsWith('e2ee:v1:'));
+    const rawText = typeof message?.text === 'string' ? message.text.trim() : '';
+
+    if (isVoice) {
+      return {
+        title: senderName,
+        body: `You have a new message from ${senderName}`,
+      };
+    }
+
+    if (!isEncrypted && rawText) {
+      const preview = rawText.length > 120 ? `${rawText.slice(0, 120)}…` : rawText;
+      return { title: senderName, body: preview };
+    }
+
+    if (type === 'image') {
+      return { title: senderName, body: `${senderName} sent a photo` };
+    }
+    if (type === 'document') {
+      return { title: senderName, body: `${senderName} sent a document` };
+    }
+
+    return {
+      title: senderName,
+      body: `You have a new message from ${senderName}`,
+    };
+  }
+
   private async afterMessageFanout(params: {
     message: any;
     senderId: string;
@@ -984,12 +1036,40 @@ export class ChatService implements OnModuleInit {
     );
 
     if (pushRecipients.length) {
+      const senderName = await this.resolveSenderDisplayName(senderId);
+      const { title, body } = this.buildPushPreview(params.message, senderName);
+
+      // Home-screen badge = total unread across chats for each recipient
+      const badgeByUserId: Record<string, number> = {};
+      await Promise.all(
+        pushRecipients.map(async (rid) => {
+          try {
+            const rows = await this.conversationRepo.manager.query(
+              `
+              SELECT COALESCE(SUM(
+                COALESCE((unread_counts->>$1)::int, 0)
+              ), 0)::int AS total
+              FROM chat_conversations
+              WHERE participant_ids @> to_jsonb(ARRAY[$1]::text[])
+              `,
+              [String(rid)],
+            );
+            badgeByUserId[rid] = Number(rows?.[0]?.total || 0) || 1;
+          } catch {
+            badgeByUserId[rid] = 1;
+          }
+        }),
+      );
+
       const pushedUserIds = await this.chatPushService.notifyUsers(
         pushRecipients,
         params.message.chatId,
         {
-          title: 'ChatTask',
-          body: 'You have a new message',
+          title,
+          body,
+          messageId: params.message.id,
+          tag: `chat-${params.message.chatId}-msg-${params.message.id}`,
+          badgeByUserId,
         },
       );
       await Promise.all(
