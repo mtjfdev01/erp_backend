@@ -19,6 +19,11 @@ import { JwtGuard } from "src/auth/jwt.guard";
 import { PermissionsGuard } from "../../permissions/guards/permissions.guard";
 import { RequiredPermissions } from "../../permissions/decorators/require-permission.decorator";
 import { CurrentUser } from "src/auth/current-user.decorator";
+import {
+  RECONCILIATION_CREATE_GUARD,
+  RECONCILIATION_LIST_VIEW_GUARD,
+  RECONCILIATION_VIEW_GUARD,
+} from "../../permissions/reconciliation-permissions.constants";
 
 const uploadOptions = {
   storage: memoryStorage(),
@@ -31,11 +36,7 @@ export class ReconciliationController {
   constructor(private readonly reconciliationService: ReconciliationService) {}
 
   @Post("upload")
-  @RequiredPermissions([
-    "fund_raising.reconciliation.create",
-    "super_admin",
-    "fund_raising_manager",
-  ])
+  @RequiredPermissions([...RECONCILIATION_CREATE_GUARD])
   @UseInterceptors(FileInterceptor("file", uploadOptions))
   async upload(
     @UploadedFile() file: Express.Multer.File,
@@ -77,13 +78,7 @@ export class ReconciliationController {
   }
 
   @Get()
-  @RequiredPermissions([
-    "fund_raising.reconciliation.list_view",
-    "fund_raising.reconciliation.view",
-    "super_admin",
-    "fund_raising_manager",
-    "fund_raising_user",
-  ])
+  @RequiredPermissions([...RECONCILIATION_LIST_VIEW_GUARD])
   async findAll(
     @Query("bank") bank?: string,
     @Query("userId") userId?: string,
@@ -119,12 +114,7 @@ export class ReconciliationController {
   }
 
   @Get(":id")
-  @RequiredPermissions([
-    "fund_raising.reconciliation.view",
-    "super_admin",
-    "fund_raising_manager",
-    "fund_raising_user",
-  ])
+  @RequiredPermissions([...RECONCILIATION_VIEW_GUARD])
   async findOne(@Param("id") id: string, @Res() res: Response) {
     try {
       const data = await this.reconciliationService.findOne(+id);

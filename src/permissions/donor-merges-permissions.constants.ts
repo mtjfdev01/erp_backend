@@ -7,13 +7,8 @@ export const DONOR_MERGES_VIEW_PERMISSIONS = [`${MODULE}.view`] as const;
 export const DONOR_MERGES_CREATE_PERMISSIONS = [`${MODULE}.create`] as const;
 export const DONOR_MERGES_UNMERGE_PERMISSIONS = [`${MODULE}.unmerge`] as const;
 
-const ELEVATED = [
-  "super_admin",
-  "fund_raising_manager",
-  "fund_raising.donors.update",
-  "fund_raising.online_donors.update",
-  "fund_raising.offline_donors.update",
-] as const;
+/** Elevated roles only — donor update no longer unlocks merge. */
+const ELEVATED = ["super_admin", "fund_raising_manager"] as const;
 
 export const DONOR_MERGES_LIST_VIEW_GUARD = [
   ...DONOR_MERGES_LIST_VIEW_PERMISSIONS,

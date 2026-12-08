@@ -21,16 +21,9 @@ import {
   ReconciliationWorkbenchActionDto,
   ReconciliationWorkbenchBulkApproveDto,
 } from "./dto/reconciliation-workbench-action.dto";
+import { RECONCILIATION_WORKBENCH_ACCESS_GUARD } from "../../permissions/reconciliation-permissions.constants";
 
-export const RECONCILIATION_WORKBENCH_ACCESS_GUARD = [
-  "super_admin",
-  "fund_raising_manager",
-  "fund_raising.online_donations.reconciler",
-  "fund_raising.offline_donations.reconciler",
-  "fund_raising.donation_box_donations.reconciler",
-  "fund_raising.recurring_donations.reconciler",
-  "fund_raising.in_kind_donations.reconciler",
-];
+export { RECONCILIATION_WORKBENCH_ACCESS_GUARD };
 
 @Controller("reconciliation-workbench")
 @UseGuards(JwtGuard, PermissionsGuard)
