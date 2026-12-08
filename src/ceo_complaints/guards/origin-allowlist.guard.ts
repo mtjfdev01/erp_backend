@@ -11,6 +11,7 @@ export const CEO_COMPLAINT_PUBLIC_ORIGINS = [
   "https://mtjfoundation.org",
   "https://www.mtjfoundation.org",
   "https://mtjf-site.vercel.app",
+  "https://mtjf-site-nextjs.vercel.app",
 ] as const;
 
 /**
