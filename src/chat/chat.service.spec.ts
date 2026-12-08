@@ -1,4 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
+jest.mock('web-push', () => ({}));
+
 import { ChatService } from './chat.service';
 
 describe('ChatService.linkMessageToTask', () => {
@@ -14,11 +16,18 @@ describe('ChatService.linkMessageToTask', () => {
     linked_task_id: null,
   };
   const messageRepo = {
+    create: jest.fn((value) => value),
     findOne: jest.fn(),
     save: jest.fn(),
   };
   const conversationRepo = {
+    create: jest.fn((value) => value),
     findOne: jest.fn(),
+    save: jest.fn(async (value) => value),
+  };
+  const chatGateway = {
+    broadcastConversationUpdate: jest.fn(),
+    broadcastNewMessage: jest.fn(),
   };
 
   let service: ChatService;
@@ -28,9 +37,7 @@ describe('ChatService.linkMessageToTask', () => {
     service = new ChatService(
       messageRepo as any,
       conversationRepo as any,
-      {} as any,
-      {} as any,
-      {} as any,
+      chatGateway as any,
       { sendToUser: jest.fn().mockResolvedValue(0) } as any,
     );
     messageRepo.findOne.mockResolvedValue({ ...message });
@@ -54,5 +61,40 @@ describe('ChatService.linkMessageToTask', () => {
       service.linkMessageToTask('message-1', '42', '9'),
     ).rejects.toBeInstanceOf(ForbiddenException);
     expect(messageRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('persists plain message content and forwarding metadata', async () => {
+    conversationRepo.findOne.mockResolvedValue(null);
+    messageRepo.save.mockImplementation(async (saved) => saved);
+
+    const result = await service.saveMessage({
+      chatId: 'conversation-1',
+      senderId: '7',
+      text: 'Forwarded message',
+      type: 'voice',
+      forwardedFrom: 'Sam',
+      replyTo: { id: 'parent-message' },
+      attachment: { type: 'audio', url: 'https://example.test/voice.webm' },
+      voiceDuration: 4,
+      participantIds: ['7'],
+    });
+
+    expect(messageRepo.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'Forwarded message',
+        forwarded_from: 'Sam',
+        reply_to: { id: 'parent-message' },
+        attachment: { type: 'audio', url: 'https://example.test/voice.webm' },
+        voice_duration: 4,
+      }),
+    );
+    expect(result).toMatchObject({
+      text: 'Forwarded message',
+      forwardedFrom: 'Sam',
+      replyTo: { id: 'parent-message' },
+      attachment: { type: 'audio', url: 'https://example.test/voice.webm' },
+      voiceDuration: 4,
+    });
+    expect(result).not.toHaveProperty('isEncrypted');
   });
 });
