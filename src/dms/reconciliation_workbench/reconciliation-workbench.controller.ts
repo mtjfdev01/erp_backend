@@ -34,7 +34,7 @@ export class ReconciliationWorkbenchController {
   ) {}
 
   @Get("items")
-  @RequiredPermissions(RECONCILIATION_WORKBENCH_ACCESS_GUARD)
+  @RequiredPermissions([...RECONCILIATION_WORKBENCH_ACCESS_GUARD])
   async getItems(
     @Query() query: ReconciliationWorkbenchQueryDto,
     @CurrentUser() currentUser: any,
@@ -59,7 +59,7 @@ export class ReconciliationWorkbenchController {
   }
 
   @Post("approve")
-  @RequiredPermissions(RECONCILIATION_WORKBENCH_ACCESS_GUARD)
+  @RequiredPermissions([...RECONCILIATION_WORKBENCH_ACCESS_GUARD])
   async approve(
     @Body() actionDto: ReconciliationWorkbenchActionDto,
     @CurrentUser() currentUser: any,
@@ -83,7 +83,7 @@ export class ReconciliationWorkbenchController {
   }
 
   @Post("reject")
-  @RequiredPermissions(RECONCILIATION_WORKBENCH_ACCESS_GUARD)
+  @RequiredPermissions([...RECONCILIATION_WORKBENCH_ACCESS_GUARD])
   async reject(
     @Body() actionDto: ReconciliationWorkbenchActionDto,
     @CurrentUser() currentUser: any,
@@ -107,7 +107,7 @@ export class ReconciliationWorkbenchController {
   }
 
   @Post("bulk-approve")
-  @RequiredPermissions(RECONCILIATION_WORKBENCH_ACCESS_GUARD)
+  @RequiredPermissions([...RECONCILIATION_WORKBENCH_ACCESS_GUARD])
   async bulkApprove(
     @Body() bulkDto: ReconciliationWorkbenchBulkApproveDto,
     @CurrentUser() currentUser: any,
