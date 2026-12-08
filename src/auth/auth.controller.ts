@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   Post,
   Body,
@@ -93,6 +94,44 @@ export class AuthController {
 
     console.log("Cookies cleared");
     return { message: "Logged out successfully" };
+  }
+
+  /**
+   * Cross-PWA shell swap: accept an existing JWT from ChatTask/DMS,
+   * set httpOnly cookie for this API origin, return session payload.
+   */
+  @Post("shell-handoff")
+  @HttpCode(HttpStatus.OK)
+  async shellHandoff(
+    @Body() body: { token?: string },
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const token = String(body?.token || "").trim();
+    if (!token) {
+      throw new BadRequestException("Token is required");
+    }
+
+    const user = await this.authService.validateToken(token);
+    const result = await this.authService.login(user);
+
+    const jwtCookieOptions = {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: (process.env.NODE_ENV === "production" ? "none" : "lax") as
+        | "none"
+        | "lax",
+      maxAge: 24 * 60 * 60 * 1000,
+      path: "/",
+    };
+    response.cookie("jwt", result.token, jwtCookieOptions);
+
+    return {
+      success: true,
+      message: "Shell session established",
+      token: result.token,
+      user: result.user,
+      permissions: result.permissions,
+    };
   }
 
   @Get("me")

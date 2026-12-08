@@ -5,6 +5,8 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  Inject,
+  forwardRef,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, In, ILike, IsNull, SelectQueryBuilder } from "typeorm";
@@ -38,6 +40,12 @@ import {
   CollectionStatus,
   DonationBoxDonation,
 } from "./donation_box_donation/entities/donation_box_donation.entity";
+import { OperationalQueriesService } from "../operational_queries/operational-queries.service";
+
+type DonationBoxWriteOptions = {
+  /** Skip informative OQ when change was applied by an actional OQ approve. */
+  skipOperationalNotice?: boolean;
+};
 
 interface PaginationOptions {
   page: number;
@@ -99,7 +107,40 @@ export class DonationBoxService {
     private readonly donationBoxAuditService: DonationBoxAuditService,
     private readonly dataScopeService: DataScopeService,
     private readonly geographicScopeService: GeographicScopeService,
+    @Inject(forwardRef(() => OperationalQueriesService))
+    private readonly operationalQueriesService: OperationalQueriesService,
   ) {}
+
+  private actorDisplayName(user: any): string | null {
+    if (!user) return null;
+    const name = `${user.first_name || ""} ${user.last_name || ""}`.trim();
+    return name || user.email || null;
+  }
+
+  private async emitDonationBoxOperationalNotice(params: {
+    kind: "created" | "updated";
+    boxId: number;
+    currentUser?: any;
+    changedFields?: string[] | null;
+  }): Promise<void> {
+    try {
+      const actorId = this.donationBoxAuditUserId(params.currentUser?.id);
+      if (!actorId) return;
+      const box = await this.findOne(params.boxId);
+      await this.operationalQueriesService.notifyDonationBoxLogged({
+        kind: params.kind,
+        box,
+        actorId,
+        actorName: this.actorDisplayName(params.currentUser),
+        changedFields: params.changedFields || null,
+      });
+    } catch (err: any) {
+      console.warn(
+        "Donation box operational notice failed:",
+        err?.message || err,
+      );
+    }
+  }
 
   async resolveDonationBoxScope(currentUser?: {
     id?: number;
@@ -320,6 +361,7 @@ export class DonationBoxService {
   async create(
     createDonationBoxDto: CreateDonationBoxDto,
     currentUser: any,
+    options?: DonationBoxWriteOptions,
   ): Promise<DonationBox> {
     try {
       let route: Route | null = null;
@@ -415,7 +457,16 @@ export class DonationBoxService {
         userId: auditUserId,
       });
 
-      return savedBox;
+      // Informative OQ → managers + box-collection reconcilers (skip bulk import)
+      if (!options?.skipOperationalNotice) {
+        await this.emitDonationBoxOperationalNotice({
+          kind: "created",
+          boxId: savedBox.id,
+          currentUser,
+        });
+      }
+
+      return this.findOne(savedBox.id);
     } catch (error) {
       if (
         error instanceof NotFoundException ||
@@ -673,7 +724,9 @@ export class DonationBoxService {
         row.require_collection_location === true || hasGps,
     } as CreateDonationBoxDto;
 
-    const box = await this.create(createDto, user);
+    const box = await this.create(createDto, user, {
+      skipOperationalNotice: true,
+    });
     return { box, skipped: false };
   }
 
@@ -1548,6 +1601,7 @@ export class DonationBoxService {
     id: number,
     updateDonationBoxDto: any,
     currentUser?: any,
+    options?: DonationBoxWriteOptions,
   ): Promise<DonationBox> {
     try {
       const donationBox = await this.donationBoxRepository.findOne({
@@ -1671,18 +1725,21 @@ export class DonationBoxService {
         });
       }
 
-      return await this.donationBoxRepository.findOne({
-        where: { id },
-        relations: [
-          "route",
-          "route.cities",
-          "route.region",
-          "route.country",
-          "assignedUsers",
-          "created_by",
-          "updated_by",
-        ],
-      });
+      const updated = await this.findOne(id);
+
+      if (
+        !options?.skipOperationalNotice &&
+        auditChanges.length > 0
+      ) {
+        await this.emitDonationBoxOperationalNotice({
+          kind: "updated",
+          boxId: id,
+          currentUser,
+          changedFields: auditChanges.map((c) => c.field),
+        });
+      }
+
+      return updated;
     } catch (error) {
       if (
         error instanceof NotFoundException ||
@@ -1706,6 +1763,7 @@ export class DonationBoxService {
     id: number,
     dto: Record<string, unknown>,
     currentUser?: any,
+    options?: DonationBoxWriteOptions,
   ): Promise<DonationBox> {
     const existing = await this.donationBoxRepository.findOne({
       where: { id, is_archived: false },
@@ -1779,7 +1837,10 @@ export class DonationBoxService {
     await this.ensureOpenPlacement(existing, auditUserId);
     await this.closeOpenPlacementsForBox(id, previousEnd, auditUserId);
 
-    await this.update(id, updateDto, currentUser);
+    // Avoid a mid-relocate "updated" notice; emit once at the end when appropriate.
+    await this.update(id, updateDto, currentUser, {
+      skipOperationalNotice: true,
+    });
     let updated = await this.findOne(id);
 
     // Detach previous POC from this box when switching contact
@@ -1872,6 +1933,15 @@ export class DonationBoxService {
           : null,
       },
     });
+
+    if (!options?.skipOperationalNotice) {
+      await this.emitDonationBoxOperationalNotice({
+        kind: "updated",
+        boxId: id,
+        currentUser,
+        changedFields: ["shop_name", "shopkeeper", "city_id", "route_id"],
+      });
+    }
 
     return updated;
   }

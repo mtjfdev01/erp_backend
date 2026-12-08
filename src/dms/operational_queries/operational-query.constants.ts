@@ -136,6 +136,32 @@ const DONATION_LOGGED_BASE = {
 /** Add new approval operations here and deploy. */
 export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
   {
+    key: "general.manual_notice",
+    kind: OperationalQueryKind.INFORMATIVE,
+    module: "General",
+    operation: "Manual informative notice",
+    subjectType: "general",
+    action: "manual_notice",
+    ...DONATION_LOGGED_BASE,
+    notifications:
+      "Staff-created FYI notice — notifies the requester's manager(s). No approve/reject on this query.",
+    notify: ["direct_manager", "hierarchy_up"],
+    notificationLinkTemplate: "/dms/operational-queries/view/{query_id}",
+    managerNotificationLinkTemplate:
+      "/dms/operational-queries/view/{query_id}",
+  },
+  {
+    key: "general.manual_request",
+    kind: OperationalQueryKind.ACTIONAL,
+    module: "General",
+    operation: "Manual approval request",
+    subjectType: "general",
+    action: "manual_request",
+    ...MANAGER_APPROVAL,
+    actions:
+      "Approve records the decision (no automatic subject change). Reject records a reason. Request information opens a reply in the same query.",
+  },
+  {
     key: "donation_box.change_status",
     kind: OperationalQueryKind.ACTIONAL,
     module: "Donation Boxes",
@@ -167,6 +193,37 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
       "Approve reallocates the donation box to the selected existing POC. Reject leaves the box unchanged. Request information opens a reply in the same query.",
   },
   {
+    key: "donation_box.created",
+    kind: OperationalQueryKind.INFORMATIVE,
+    module: "Donation Boxes",
+    operation: "Donation box created (automated notify)",
+    subjectType: "donation_box",
+    action: "created",
+    ...DONATION_LOGGED_BASE,
+    notifications:
+      "Automated on donation-box create — notifies the creator's manager(s) and donation-box collection reconcilers. No user reason/input.",
+    notify: ["direct_manager", "box_collection_reconcilers"],
+    // No workbench item for box create — both audiences open the box record / OQ.
+    notificationLinkTemplate: "/dms/donation_box/view/{subject_id}",
+    managerNotificationLinkTemplate:
+      "/dms/operational-queries/view/{query_id}",
+  },
+  {
+    key: "donation_box.updated",
+    kind: OperationalQueryKind.INFORMATIVE,
+    module: "Donation Boxes",
+    operation: "Donation box updated (automated notify)",
+    subjectType: "donation_box",
+    action: "updated",
+    ...DONATION_LOGGED_BASE,
+    notifications:
+      "Automated on donation-box update — notifies the updater's manager(s) and donation-box collection reconcilers. No user reason/input.",
+    notify: ["direct_manager", "box_collection_reconcilers"],
+    notificationLinkTemplate: "/dms/donation_box/view/{subject_id}",
+    managerNotificationLinkTemplate:
+      "/dms/operational-queries/view/{query_id}",
+  },
+  {
     key: "donation_box_donation.collection_logged",
     kind: OperationalQueryKind.INFORMATIVE,
     module: "Donation Box Collections",
@@ -195,7 +252,7 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
     notificationLinkTemplate:
       "/dms/reconciliation-workbench?tab=offline&search={subject_id}",
     managerNotificationLinkTemplate:
-      "/donations/offline_donations/view/{subject_id}",
+      "/dms/operational-queries/view/{query_id}",
   },
   {
     key: "donation.logged_online",
@@ -241,6 +298,19 @@ export const OPERATIONAL_WORKFLOWS: OperationalWorkflow[] = [
       "/dms/reconciliation-workbench?tab=offline&search={subject_id}",
     managerNotificationLinkTemplate:
       "/donations/offline_donations/view/{subject_id}",
+  },
+  {
+    key: "donor.registered",
+    ...DONATION_LOGGED_BASE,
+    module: "Donors",
+    subjectType: "donor",
+    action: "registered",
+    operation: "Donor registered (automated)",
+    notifications:
+      "Automated on donor registration — notifies the registrar's manager(s). No user reason/input.",
+    notify: ["direct_manager"],
+    notificationLinkTemplate: "/dms/donors/view/{subject_id}",
+    managerNotificationLinkTemplate: "/dms/donors/view/{subject_id}",
   },
   {
     key: "recurring_donation.subscription_logged",

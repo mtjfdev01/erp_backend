@@ -4,6 +4,8 @@ import {
   BadRequestException,
   Inject,
   forwardRef,
+  Optional,
+  Logger,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
@@ -16,9 +18,11 @@ import {
   FilterPayload,
 } from "../utils/filters/common-filter.util";
 import { NotificationsGateway } from "./notifications.gateway";
+import { ChatPushService } from "../chat/chat-push.service";
 
 @Injectable()
 export class NotificationsService {
+  private readonly logger = new Logger(NotificationsService.name);
   // Define searchable columns for notification search
   private readonly searchableColumns = ["title", "message"];
 
@@ -29,6 +33,9 @@ export class NotificationsService {
     private readonly userNotificationRepository: Repository<UserNotification>,
     @Inject(forwardRef(() => NotificationsGateway))
     private readonly notificationsGateway: NotificationsGateway,
+    @Optional()
+    @Inject(forwardRef(() => ChatPushService))
+    private readonly chatPushService?: ChatPushService,
   ) {}
 
   /**
@@ -85,21 +92,22 @@ export class NotificationsService {
         await this.userNotificationRepository.save(userNotification);
       }
 
-      // Send real-time notification via WebSocket
+      // Send real-time notification via WebSocket + VAPID (DMS/ChatTask SW)
       if (usersToNotify.length > 0) {
+        const payload = {
+          id: savedNotification.id,
+          title: savedNotification.title,
+          message: savedNotification.message,
+          type: savedNotification.type,
+          link: savedNotification.link,
+          metadata: savedNotification.metadata,
+          created_at: savedNotification.created_at,
+          is_read: false,
+        };
         try {
           await this.notificationsGateway.sendNotificationToUsers(
             usersToNotify,
-            {
-              id: savedNotification.id,
-              title: savedNotification.title,
-              message: savedNotification.message,
-              type: savedNotification.type,
-              link: savedNotification.link,
-              metadata: savedNotification.metadata,
-              created_at: savedNotification.created_at,
-              is_read: false,
-            },
+            payload,
           );
         } catch (error) {
           console.error(
@@ -108,12 +116,62 @@ export class NotificationsService {
           );
           // Don't throw - notification is already saved
         }
+
+        await this.sendVapidPush(usersToNotify, savedNotification);
       }
 
       return savedNotification;
     } catch (error) {
       throw new BadRequestException(
         `Failed to create notification: ${error.message}`,
+      );
+    }
+  }
+
+  /**
+   * Fan out ERP/DMS notifications over the shared VAPID subscription table
+   * so background DMS/ChatTask clients still get a system popup.
+   */
+  private async sendVapidPush(
+    userIds: number[],
+    notification: Notification,
+  ): Promise<void> {
+    if (!this.chatPushService || !userIds?.length) return;
+
+    const erpOrigin = (
+      process.env.ERP_FRONTEND_URL ||
+      process.env.DMS_FRONTEND_URL ||
+      process.env.FRONTEND_URL ||
+      ""
+    ).replace(/\/$/, "");
+    const link = notification.link || "/";
+    const absoluteUrl =
+      link.startsWith("http://") || link.startsWith("https://")
+        ? link
+        : `${erpOrigin}${link.startsWith("/") ? link : `/${link}`}`;
+    const taskId =
+      notification.metadata &&
+      (notification.metadata as any).task_id != null
+        ? (notification.metadata as any).task_id
+        : null;
+
+    try {
+      await this.chatPushService.notifyUsers(
+        userIds.map(String),
+        "dms",
+        {
+          title: notification.title,
+          body: notification.message,
+          tag: `dms-notif-${notification.id}`,
+          url: absoluteUrl || link,
+          taskId,
+          appOrigin: erpOrigin || undefined,
+          iconPath: "/icons/icon-192.png",
+        },
+      );
+    } catch (error: any) {
+      this.logger.warn(
+        `VAPID push failed for notification ${notification.id}: ${error?.message || error}`,
       );
     }
   }

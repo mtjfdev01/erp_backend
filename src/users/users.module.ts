@@ -15,6 +15,8 @@ import { DonorFollowup } from "../dms/donor_relationship/entities/donor-followup
 import { DonorInteraction } from "../dms/donor_relationship/entities/donor-interaction.entity";
 import { DonationBox } from "../dms/donation_box/entities/donation-box.entity";
 import { DonationBoxDonation } from "../dms/donation_box/donation_box_donation/entities/donation_box_donation.entity";
+import { OperationalQuery } from "../dms/operational_queries/entities/operational-query.entity";
+import { WorkLog } from "../timesheets/entities/work-log.entity";
 import { EmailModule } from "../email/email.module";
 
 @Module({
@@ -29,6 +31,8 @@ import { EmailModule } from "../email/email.module";
       DonorInteraction,
       DonationBox,
       DonationBoxDonation,
+      OperationalQuery,
+      WorkLog,
     ]),
     JwtModule.register({
       secret: process.env.JWT_SECRET || "your-secret-key",

@@ -1,4 +1,4 @@
-import { Module } from "@nestjs/common";
+import { Module, forwardRef } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 import { JwtModule } from "@nestjs/jwt";
 import { DonorService } from "./donor.service";
@@ -16,6 +16,7 @@ import { DonorGeoBackfillRunner } from "./donor-geo-backfill.runner";
 import { DonorAuditModule } from "./audit/donor-audit.module";
 import { DonorPipelineStageHistory } from "./pipeline/entities/donor-pipeline-stage-history.entity";
 import { OrganizationsModule } from "../organizations/organizations.module";
+import { OperationalQueriesModule } from "../operational_queries/operational-queries.module";
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { OrganizationsModule } from "../organizations/organizations.module";
     PermissionsModule,
     UsersModule,
     DashboardModule,
+    forwardRef(() => OperationalQueriesModule),
   ],
   controllers: [DonorController],
   providers: [

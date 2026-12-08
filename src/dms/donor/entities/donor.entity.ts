@@ -256,6 +256,16 @@ export class Donor extends BaseEntity {
   @Column({ type: "timestamptz", nullable: true, default: null })
   merged_at: Date | null;
 
+  /**
+   * Individual → CSR conversion — additive only.
+   * When set, this individual profile was converted into a CSR donor company.
+   */
+  @Column({ type: "int", nullable: true, default: null })
+  migrated_to_csr_donor_id: number | null;
+
+  @Column({ type: "timestamptz", nullable: true, default: null })
+  migrated_to_csr_at: Date | null;
+
   /** Extra phones/emails kept when merging duplicates with different contacts. */
   @Column({ type: "jsonb", nullable: true, default: null })
   alternate_contacts: {

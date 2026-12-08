@@ -33,6 +33,7 @@ import { verifyJazzCashSecureHash } from "./jazzcash/jazzcash-hash.util";
 import { DonorService } from "../dms/donor/donor.service";
 import { NotificationsService } from "../notifications/notifications.service";
 import { NotificationType } from "../notifications/entities/notification.entity";
+import { isNotificationFeatureEnabled } from "../notifications/notification-feature-flags";
 import {
   applyCommonFilters,
   FilterPayload,
@@ -4844,7 +4845,7 @@ export class DonationsService {
       // Find the donation
       const donation = await this.donationRepository.findOne({
         where: { id: donationId },
-        relations: ["donor"],
+        relations: ["donor", "created_by"],
       });
 
       if (!donation) {
@@ -4936,6 +4937,41 @@ export class DonationsService {
         await this.afterSuccessfulDonationPayment(donationId, {
           skipThanks: channel === "offline",
         });
+
+        // Feature-flagged: notify the staff member who logged the donation
+        if (isNotificationFeatureEnabled("NOTIFY_ON_DONATION_RECONCILED")) {
+          const creatorId =
+            Number((donation as any).created_by?.id) ||
+            Number((donation as any).created_by_id) ||
+            0;
+          if (
+            Number.isFinite(creatorId) &&
+            creatorId > 0 &&
+            creatorId !== Number(auditUserId)
+          ) {
+            try {
+              await this.notificationsService.create(
+                {
+                  title: "Donation Completed",
+                  message: `Your donation #${donationId} was completed by the reconciler.`,
+                  type: NotificationType.DONATION,
+                  link: `/donations/online_donations/view/${donationId}`,
+                  metadata: {
+                    donation_id: donationId,
+                    event: "reconciled_completed",
+                    reconciled_by: auditUserId,
+                  },
+                },
+                [creatorId],
+                user,
+              );
+            } catch (notifyErr: any) {
+              this.logger.warn(
+                `Donation reconcile notify failed for ${donationId}: ${notifyErr?.message}`,
+              );
+            }
+          }
+        }
       }
 
       if (

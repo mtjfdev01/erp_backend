@@ -147,6 +147,23 @@ export class UsersController {
     return this.usersService.getTeamFilterOptions(Number(userId), search);
   }
 
+  /** Manager view: Me + paginated direct-report performance cards. */
+  @Get("my-team/performance-cards")
+  @UseGuards(JwtGuard)
+  async getMyTeamPerformanceCards(
+    @CurrentUser() user: User,
+    @Query("page") page?: string,
+    @Query("pageSize") pageSize?: string,
+    @Query("search") search?: string,
+  ) {
+    const data = await this.userPerformanceService.getManagerTeamCards(user, {
+      page: page ? parseInt(page, 10) : 1,
+      pageSize: pageSize ? parseInt(pageSize, 10) : 10,
+      search: search || "",
+    });
+    return { success: true, data };
+  }
+
   @Get("by-ids")
   @UseGuards(JwtGuard)
   async getUsersByIds(@Query("ids") ids: string | string[]) {

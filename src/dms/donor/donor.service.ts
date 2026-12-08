@@ -1,4 +1,12 @@
-import { Injectable, ConflictException, NotFoundException, ForbiddenException, BadRequestException } from "@nestjs/common";
+import {
+  Injectable,
+  ConflictException,
+  NotFoundException,
+  ForbiddenException,
+  BadRequestException,
+  Inject,
+  forwardRef,
+} from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, SelectQueryBuilder } from "typeorm";
 import { Donor, DonorType } from "./entities/donor.entity";
@@ -41,6 +49,7 @@ import {
 } from "./pipeline/donor-pipeline.constants";
 import { OrganizationsService } from "../organizations/organizations.service";
 import { OrganizationAffiliationRole } from "../organizations/entities/donor-organization-affiliation.entity";
+import { OperationalQueriesService } from "../operational_queries/operational-queries.service";
 
 interface PaginationOptions {
   page: number;
@@ -92,6 +101,8 @@ export class DonorService {
     private readonly geographicScopeService: GeographicScopeService,
     private readonly permissionsService: PermissionsService,
     private readonly organizationsService: OrganizationsService,
+    @Inject(forwardRef(() => OperationalQueriesService))
+    private readonly operationalQueriesService: OperationalQueriesService,
   ) {}
 
   async getDonorSourceAccess(
@@ -713,6 +724,27 @@ export class DonorService {
 
       // Dashboard aggregates removed (fundraising dashboard reads directly from main tables)
 
+      if (auditUserId != null && auditUserId > 0) {
+        const actorName =
+          [user?.first_name, user?.last_name].filter(Boolean).join(" ").trim() ||
+          user?.email ||
+          "A user";
+        try {
+          await this.operationalQueriesService.notifyDonorLogged({
+            donor: {
+              id: savedDonor.id,
+              name: savedDonor.name,
+              email: savedDonor.email,
+              phone: savedDonor.phone,
+            },
+            actorId: auditUserId,
+            actorName,
+          });
+        } catch {
+          // Non-blocking — donor create must succeed even if notify fails
+        }
+      }
+
       // Remove password from response
       delete savedDonor.password;
       delete (savedDonor as any).password_enc;
@@ -880,6 +912,9 @@ export class DonorService {
 
       // Soft-merged duplicates stay out of normal donor lists
       queryBuilder.andWhere("donor.merged_into_donor_id IS NULL");
+
+      // Individuals converted to CSR stay out of normal donor lists
+      queryBuilder.andWhere("donor.migrated_to_csr_donor_id IS NULL");
 
       // Apply is_active filter
       if (is_active !== undefined) {
