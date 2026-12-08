@@ -12,8 +12,6 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ChatMessageEntity } from './entities/chat-message.entity';
 import { ConversationEntity } from './entities/conversation.entity';
-import { UserE2eeKeyEntity } from './entities/user-e2ee-key.entity';
-import { ConversationKeyBundleEntity } from './entities/conversation-key-bundle.entity';
 import { CreateChatMessageDto, ReactMessageDto } from './dto/create-message.dto';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { ChatGateway } from './chat.gateway';
@@ -25,7 +23,6 @@ export class ChatService implements OnModuleInit {
 
   // In-memory cache for fast sub-millisecond retrieval with mutation-based invalidation
   private conversationsCache = new Map<string, { data: any[]; expiresAt: number }>();
-  private keysCache = new Map<string, { data: string; expiresAt: number }>();
   private readonly CACHE_TTL_MS = 15000; // 15 seconds
 
   public invalidateCache(userId?: string) {
@@ -100,10 +97,6 @@ export class ChatService implements OnModuleInit {
     private readonly messageRepo: Repository<ChatMessageEntity>,
     @InjectRepository(ConversationEntity)
     private readonly conversationRepo: Repository<ConversationEntity>,
-    @InjectRepository(UserE2eeKeyEntity)
-    private readonly userKeyRepo: Repository<UserE2eeKeyEntity>,
-    @InjectRepository(ConversationKeyBundleEntity)
-    private readonly keyBundleRepo: Repository<ConversationKeyBundleEntity>,
     @Inject(forwardRef(() => ChatGateway))
     private readonly chatGateway: ChatGateway,
     private readonly chatPushService: ChatPushService,
@@ -435,9 +428,8 @@ export class ChatService implements OnModuleInit {
 
     const pids = (conv.participant_ids || []).map(String);
 
-    // Delete associated messages, key bundles, and the conversation entity
+    // Delete associated messages and the conversation entity
     await this.messageRepo.delete({ chat_id: id });
-    await this.keyBundleRepo.delete({ conversation_id: id });
     await this.conversationRepo.delete({ id });
 
     // Invalidate in-memory cache so subsequent fetches hit fresh database state
@@ -575,6 +567,7 @@ export class ChatService implements OnModuleInit {
         'm.read_by',
         'm.delivered_to',
         'm.reply_to',
+        'm.forwarded_from',
         'm.parent_message_id',
         'm.attachment',
         'm.attachments',
@@ -589,8 +582,6 @@ export class ChatService implements OnModuleInit {
         'm.deleted_for_everyone',
         'm.deleted_at',
         'm.deleted_by',
-        'm.is_encrypted',
-        'm.key_version',
       ])
       .where('(m.chat_id = :chatId OR m.conversation_id = :chatId)', { chatId });
 
@@ -769,11 +760,7 @@ export class ChatService implements OnModuleInit {
     const parentMsgId = dto.replyTo?.id || (dto as any).parentMessageId || null;
     const attachment = dto.attachment || ((dto as any).attachments?.[0] || null);
     const attachments = (dto as any).attachments || (dto.attachment ? [dto.attachment] : null);
-    const isEncrypted = Boolean(
-      (dto as any).isEncrypted ||
-      (text && text.startsWith('e2ee:v1:'))
-    );
-    const keyVersion = (dto as any).keyVersion || 1;
+    const isLegacyCiphertext = text.startsWith('e2ee:v1:');
 
     const entity = this.messageRepo.create({
       id,
@@ -787,6 +774,7 @@ export class ChatService implements OnModuleInit {
       delivery_status: status,
       timestamp: nowIso,
       reply_to: dto.replyTo || null,
+      forwarded_from: dto.forwardedFrom || null,
       parent_message_id: parentMsgId,
       attachment,
       attachments,
@@ -797,8 +785,6 @@ export class ChatService implements OnModuleInit {
       reactions: dto.reactions || [],
       is_edited: false,
       is_deleted: false,
-      is_encrypted: isEncrypted,
-      key_version: keyVersion,
       delivered_to: {},
       read_by: {},
     });
@@ -806,7 +792,7 @@ export class ChatService implements OnModuleInit {
     const saved = await this.messageRepo.save(entity);
 
     // Update conversation last_message & increment unread_counts for recipients
-    const displaySnippet = isEncrypted
+    const displaySnippet = isLegacyCiphertext
       ? ''
       : (text || (dto.voiceDuration ? 'Voice message' : 'Shared an attachment'));
 
@@ -979,9 +965,6 @@ export class ChatService implements OnModuleInit {
       type === 'audio' ||
       Boolean(message?.voiceDuration) ||
       Boolean(message?.voice_duration);
-    const isEncrypted =
-      Boolean(message?.isEncrypted) ||
-      (typeof message?.text === 'string' && message.text.startsWith('e2ee:v1:'));
     const rawText = typeof message?.text === 'string' ? message.text.trim() : '';
 
     if (isVoice) {
@@ -991,7 +974,7 @@ export class ChatService implements OnModuleInit {
       };
     }
 
-    if (!isEncrypted && rawText) {
+    if (rawText && !rawText.startsWith('e2ee:v1:')) {
       const preview = rawText.length > 120 ? `${rawText.slice(0, 120)}…` : rawText;
       return { title: senderName, body: preview };
     }
@@ -1078,137 +1061,6 @@ export class ChatService implements OnModuleInit {
         ),
       );
     }
-  }
-
-  // --- E2EE Key Management ---
-
-  async saveUserPublicKey(
-    userId: string,
-    publicKey: string,
-    keyType: string = 'RSA-OAEP',
-    encryptedPrivateKey?: string,
-    keyDerivationSalt?: string,
-  ): Promise<UserE2eeKeyEntity> {
-    let keyRecord = await this.userKeyRepo.findOne({ where: { user_id: userId } });
-    if (!keyRecord) {
-      keyRecord = this.userKeyRepo.create({
-        user_id: userId,
-        public_key: publicKey,
-        key_type: keyType,
-        encrypted_private_key: encryptedPrivateKey,
-        key_derivation_salt: keyDerivationSalt,
-      });
-    } else {
-      keyRecord.public_key = publicKey;
-      keyRecord.key_type = keyType;
-      if (encryptedPrivateKey) {
-        keyRecord.encrypted_private_key = encryptedPrivateKey;
-      }
-      if (keyDerivationSalt) {
-        keyRecord.key_derivation_salt = keyDerivationSalt;
-      }
-    }
-    const saved = await this.userKeyRepo.save(keyRecord);
-    this.keysCache.delete(userId);
-    return saved;
-  }
-
-  async getUserPublicKey(userId: string): Promise<UserE2eeKeyEntity | null> {
-    return this.userKeyRepo.findOne({ where: { user_id: userId } });
-  }
-
-  async getUsersPublicKeys(userIds: string[]): Promise<Record<string, string>> {
-    if (!userIds || userIds.length === 0) return {};
-    const missingIds: string[] = [];
-    const result: Record<string, string> = {};
-
-    const now = Date.now();
-    for (const id of userIds) {
-      const cached = this.keysCache.get(id);
-      if (cached && cached.expiresAt > now) {
-        result[id] = cached.data;
-      } else {
-        missingIds.push(id);
-      }
-    }
-
-    if (missingIds.length > 0) {
-      const keys = await this.userKeyRepo.createQueryBuilder('k')
-        .select(['k.user_id', 'k.public_key'])
-        .where('k.user_id IN (:...missingIds)', { missingIds })
-        .getMany();
-
-      for (const k of keys) {
-        result[k.user_id] = k.public_key;
-        this.keysCache.set(k.user_id, {
-          data: k.public_key,
-          expiresAt: now + 60000,
-        });
-      }
-    }
-    return result;
-  }
-
-  async saveKeyBundle(
-    conversationId: string,
-    keyVersion: number,
-    bundles: Array<{ userId: string; encryptedKey: string }>,
-    createdBy: string,
-  ): Promise<any[]> {
-    const saved: ConversationKeyBundleEntity[] = [];
-    for (const item of bundles) {
-      let bundle = await this.keyBundleRepo.findOne({
-        where: {
-          conversation_id: conversationId,
-          key_version: keyVersion,
-          user_id: String(item.userId),
-        },
-      });
-      if (!bundle) {
-        bundle = this.keyBundleRepo.create({
-          conversation_id: conversationId,
-          key_version: keyVersion,
-          user_id: String(item.userId),
-          encrypted_key: item.encryptedKey,
-          created_by: createdBy,
-        });
-      } else {
-        bundle.encrypted_key = item.encryptedKey;
-        bundle.created_by = createdBy;
-      }
-      saved.push(await this.keyBundleRepo.save(bundle));
-    }
-    return saved;
-  }
-
-  async getKeyBundleForUser(conversationId: string, userId: string, keyVersion?: number): Promise<any | null> {
-    // 1. Authorization: verify user is in conversation participants if conversation is tracked
-    const conv = await this.conversationRepo.findOne({ where: { id: conversationId } });
-    if (conv && conv.participant_ids && conv.participant_ids.length > 0 && !(conv.participant_ids || []).map(String).includes(String(userId))) {
-      throw new ForbiddenException('Access denied. You are not a participant of this conversation.');
-    }
-
-    const whereClause: any = {
-      conversation_id: conversationId,
-      user_id: String(userId),
-    };
-    if (keyVersion) {
-      whereClause.key_version = keyVersion;
-    }
-
-    const bundle = await this.keyBundleRepo.findOne({
-      where: whereClause,
-      order: { key_version: 'DESC' },
-    });
-    return bundle;
-  }
-
-  async getAllKeyBundlesForUser(userId: string): Promise<any[]> {
-    const bundles = await this.keyBundleRepo.find({
-      where: { user_id: String(userId) },
-      order: { conversation_id: 'ASC', key_version: 'DESC' },
-    });
-    return bundles;
   }
 
   getPresence() {
@@ -1605,6 +1457,7 @@ export class ChatService implements OnModuleInit {
       readBy: entity.read_by || {},
       deliveredTo: entity.delivered_to || {},
       replyTo: isDeletedForEveryone ? undefined : (entity.reply_to || undefined),
+      forwardedFrom: isDeletedForEveryone ? undefined : (entity.forwarded_from || undefined),
       parentMessageId: entity.parent_message_id || entity.reply_to?.id || undefined,
       attachment: isDeletedForEveryone ? undefined : (entity.attachment || undefined),
       attachments: isDeletedForEveryone ? [] : (entity.attachments || (entity.attachment ? [entity.attachment] : [])),
@@ -1619,8 +1472,6 @@ export class ChatService implements OnModuleInit {
       deletedFor: Array.isArray(entity.deleted_for) ? entity.deleted_for.map(String) : [],
       deletedAt: entity.deleted_at ? entity.deleted_at.toISOString() : undefined,
       deletedBy: entity.deleted_by || undefined,
-      isEncrypted: isDeletedForEveryone ? false : Boolean(entity.is_encrypted),
-      keyVersion: entity.key_version || 1,
     };
   }
 }

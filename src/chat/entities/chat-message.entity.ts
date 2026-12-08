@@ -47,6 +47,9 @@ export class ChatMessageEntity {
   @Column({ type: 'jsonb', nullable: true })
   reply_to: Record<string, any> | null;
 
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  forwarded_from: string | null;
+
   @Column({ type: 'varchar', length: 120, nullable: true })
   parent_message_id: string | null;
 
