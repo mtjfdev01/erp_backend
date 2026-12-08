@@ -147,13 +147,57 @@ export class OperationalQueriesService {
         `Unsupported operational query: ${dto.subject_type}.${dto.action}`,
       );
     }
+
+    // Staff-created informative notice (managers get FYI; no approve/reject).
     if (isInformativeKind(workflow.kind)) {
-      throw new BadRequestException(
-        `Informative workflow ${workflow.key} is system-generated and cannot be submitted via this endpoint`,
-      );
+      if (workflow.key !== "general.manual_notice") {
+        throw new BadRequestException(
+          `Informative workflow ${workflow.key} is system-generated and cannot be submitted via this endpoint`,
+        );
+      }
+      const title = String(dto.title || "").trim();
+      const reason = String(dto.reason || "").trim();
+      if (!title) {
+        throw new BadRequestException("title is required for a manual notice");
+      }
+      if (!reason) {
+        throw new BadRequestException("reason is required for a manual notice");
+      }
+      const subjectId =
+        Number(dto.subject_id) > 0 ? Number(dto.subject_id) : requesterId;
+      const notice = await this.createInformative({
+        subjectType: "general",
+        subjectId,
+        action: "manual_notice",
+        title,
+        reason,
+        payload: {
+          ...(dto.payload || {}),
+          manual: true,
+        },
+        subjectMeta: {
+          label: title,
+          manual: true,
+          ...(dto.subject_meta || {}),
+        },
+        requestedById: requesterId,
+        notificationLink: "/dms/operational-queries/view/{query_id}",
+        managerNotificationLink: "/dms/operational-queries/view/{query_id}",
+      });
+      if (!notice) {
+        throw new BadRequestException(
+          "Could not create notice — assign a manager or check routing",
+        );
+      }
+      return notice;
     }
 
-    const subjectId = Number(dto.subject_id);
+    const subjectId =
+      Number(dto.subject_id) > 0
+        ? Number(dto.subject_id)
+        : dto.subject_type === "general"
+          ? requesterId
+          : 0;
     if (!Number.isFinite(subjectId) || subjectId <= 0) {
       throw new BadRequestException("subject_id is required");
     }
@@ -187,33 +231,37 @@ export class OperationalQueriesService {
       action: normalizedAction,
       subject_id: subjectId,
       approver_id: routing.approverId,
+      payload: dto.payload || {},
     };
 
     const prepared = await this.prepareSubjectRequest(normalizedDto);
 
-    const blocker = await this.queryRepo
-      .createQueryBuilder("q")
-      .where("q.is_archived = false")
-      .andWhere("q.subject_type = :subjectType", {
-        subjectType: normalizedDto.subject_type,
-      })
-      .andWhere("q.subject_id = :subjectId", { subjectId })
-      .andWhere("q.action = :action", { action: normalizedDto.action })
-      .andWhere("q.query_kind IN (:...kinds)", {
-        kinds: [OperationalQueryKind.ACTIONAL, "approval"],
-      })
-      .andWhere("q.status IN (:...statuses)", {
-        statuses: [
-          OperationalQueryStatus.PENDING,
-          OperationalQueryStatus.AWAITING_RESPONSE,
-        ],
-      })
-      .orderBy("q.id", "DESC")
-      .getOne();
-    if (blocker) {
-      throw new BadRequestException(
-        `A pending operational query (#${blocker.id}) already exists for this change. Wait for approval or cancel it first.`,
-      );
+    // Duplicate pending check — skip for free-form general.manual_request
+    if (normalizedDto.subject_type !== "general") {
+      const blocker = await this.queryRepo
+        .createQueryBuilder("q")
+        .where("q.is_archived = false")
+        .andWhere("q.subject_type = :subjectType", {
+          subjectType: normalizedDto.subject_type,
+        })
+        .andWhere("q.subject_id = :subjectId", { subjectId })
+        .andWhere("q.action = :action", { action: normalizedDto.action })
+        .andWhere("q.query_kind IN (:...kinds)", {
+          kinds: [OperationalQueryKind.ACTIONAL, "approval"],
+        })
+        .andWhere("q.status IN (:...statuses)", {
+          statuses: [
+            OperationalQueryStatus.PENDING,
+            OperationalQueryStatus.AWAITING_RESPONSE,
+          ],
+        })
+        .orderBy("q.id", "DESC")
+        .getOne();
+      if (blocker) {
+        throw new BadRequestException(
+          `A pending operational query (#${blocker.id}) already exists for this change. Wait for approval or cancel it first.`,
+        );
+      }
     }
 
     const row = this.queryRepo.create({
@@ -424,6 +472,32 @@ export class OperationalQueriesService {
           box_id_no: box.box_id_no,
           shop_name: box.shop_name,
           requested_poc_id: pocId,
+        },
+      };
+    }
+
+    if (dto.subject_type === "general" && dto.action === "manual_request") {
+      const title =
+        String(dto.title || "").trim() ||
+        "Manual approval request";
+      const reason = String(dto.reason || "").trim();
+      if (!reason) {
+        throw new BadRequestException(
+          "reason is required for a manual approval request",
+        );
+      }
+      return {
+        title,
+        payload: {
+          ...(dto.payload || {}),
+          manual: true,
+          note: reason,
+        },
+        previous_payload: {},
+        subject_meta: {
+          label: title,
+          manual: true,
+          ...(dto.subject_meta || {}),
         },
       };
     }
@@ -1042,6 +1116,61 @@ export class OperationalQueriesService {
   }
 
   /**
+   * After a staff donor registration — notify the registrar's manager(s).
+   */
+  async notifyDonorLogged(params: {
+    donor: {
+      id: number;
+      name?: string | null;
+      email?: string | null;
+      phone?: string | null;
+    };
+    actorId?: number | null;
+    actorName?: string | null;
+  }): Promise<OperationalQuery | null> {
+    const donor = params.donor;
+    if (!donor?.id) return null;
+
+    const requestedById = Number(params.actorId) || 0;
+    if (!requestedById || requestedById <= 0 || requestedById === -1) {
+      return null;
+    }
+
+    const donorName = donor.name || donor.email || `Donor #${donor.id}`;
+    const actorName = params.actorName || "A user";
+    const title = `${actorName} registered donor ${donorName}`;
+    const reason = `${actorName} added donor ${donorName}${
+      donor.phone ? ` (${donor.phone})` : ""
+    }. Managers can review the donor record.`;
+
+    try {
+      return await this.createInformative({
+        subjectType: "donor",
+        subjectId: donor.id,
+        action: "registered",
+        title,
+        reason,
+        payload: {
+          donor_id: donor.id,
+          donor_name: donorName,
+          email: donor.email || null,
+          phone: donor.phone || null,
+          actor_name: actorName,
+        },
+        subjectMeta: {
+          label: donorName,
+          donor_id: donor.id,
+          actor_name: actorName,
+        },
+        requestedById,
+      });
+    } catch (err: any) {
+      console.warn("notifyDonorLogged failed:", err?.message || err);
+      return null;
+    }
+  }
+
+  /**
    * After a donation-box collection is saved — notify managers + reconcilers.
    */
   async notifyCollectionLogged(params: {
@@ -1098,10 +1227,10 @@ export class OperationalQueriesService {
       return null;
     }
 
-    const title = `${collectorName} collected ${amountLabel} for ${boxLabel}`;
-    const reason = `${collectorName} collected ${amountLabel} PKR for donation box ${boxLabel}${
+    const title = `${collectorName} collected ${amountLabel} PKR from ${boxLabel}`;
+    const reason = `${collectorName} collected ${amountLabel} PKR from donation box ${boxLabel}${
       box?.box_id_no ? ` (${box.box_id_no})` : ""
-    }. Reconcilers can open this collection in Reconciliation Workbench to approve.`;
+    }${box?.shop_name ? ` — shop: ${box.shop_name}` : ""}. Managers can review this notice; reconcilers can open the collection in Reconciliation Workbench to approve.`;
 
     try {
       return await this.createInformative({
@@ -1117,10 +1246,13 @@ export class OperationalQueriesService {
           collection_date: collection.collection_date || null,
           collector_name: collectorName,
           collected_by_id: collection.collected_by_id || null,
+          shop_name: box?.shop_name || null,
+          box_id_no: box?.box_id_no || null,
         },
         subjectMeta: {
           label: boxLabel,
           box_id_no: box?.box_id_no || null,
+          shop_name: box?.shop_name || null,
           donation_box_id: collection.donation_box_id,
           collection_id: collection.id,
           collection_amount: amountNum,
@@ -1203,8 +1335,13 @@ export class OperationalQueriesService {
       "a donor";
     const actorName = params.actorName || "A user";
 
-    const title = `${actorName} added a ${channelLabel} donation of ${amountLabel} ${currency}`;
-    const reason = `${actorName} added ${channelLabel} donation #${donation.id} of ${amountLabel} ${currency} from ${donorName}. Managers can view the record; reconcilers can approve or reject it in Reconciliation Workbench.`;
+    // Offline: emphasize who counted how much from which donor (manager FYI).
+    const title = isOnline || isInKind
+      ? `${actorName} added a ${channelLabel} donation of ${amountLabel} ${currency}`
+      : `${actorName} counted ${amountLabel} ${currency} donation from ${donorName}`;
+    const reason = isOnline || isInKind
+      ? `${actorName} added ${channelLabel} donation #${donation.id} of ${amountLabel} ${currency} from ${donorName}. Managers can view the record; reconcilers can approve or reject it in Reconciliation Workbench.`
+      : `${actorName} counted / logged ${amountLabel} ${currency} (${channelLabel} donation #${donation.id}) from donor ${donorName}. Managers can review this notice; reconcilers can approve or reject it in Reconciliation Workbench.`;
 
     try {
       return await this.createInformative({
@@ -1223,6 +1360,8 @@ export class OperationalQueriesService {
           csr_poc_id: donation.csr_poc_id || null,
           status: donation.status || null,
           channel: channelLabel,
+          donor_name: donorName,
+          actor_name: actorName,
         },
         subjectMeta: {
           label: `Donation #${donation.id}`,
@@ -1236,6 +1375,121 @@ export class OperationalQueriesService {
       });
     } catch (err: any) {
       console.warn("notifyDonationLogged failed:", err?.message || err);
+      return null;
+    }
+  }
+
+  /**
+   * After donation-box create / update — notify managers + box-collection reconcilers.
+   * Includes shop / city / region in the notice text.
+   */
+  async notifyDonationBoxLogged(params: {
+    kind: "created" | "updated";
+    box: {
+      id: number;
+      name?: string | null;
+      shop_name?: string | null;
+      shopkeeper?: string | null;
+      box_id_no?: string | null;
+      landmark_marketplace?: string | null;
+      address?: string | null;
+      city_id?: number | null;
+      route_id?: number | null;
+      status?: string | null;
+      city?: {
+        name?: string | null;
+        region?: { name?: string | null } | null;
+      } | null;
+      route?: {
+        name?: string | null;
+        region?: { name?: string | null } | null;
+      } | null;
+    };
+    actorId?: number | null;
+    actorName?: string | null;
+    /** Optional short list of changed fields for updates */
+    changedFields?: string[] | null;
+  }): Promise<OperationalQuery | null> {
+    const box = params.box;
+    if (!box?.id) return null;
+
+    const requestedById = Number(params.actorId) || 0;
+    if (!requestedById || requestedById <= 0 || requestedById === -1) {
+      return null;
+    }
+
+    const action = params.kind === "created" ? "created" : "updated";
+    const actorName = params.actorName || "A user";
+    const shopName = box.shop_name || box.name || "Unknown shop";
+    const boxLabel = box.box_id_no
+      ? `${shopName} (${box.box_id_no})`
+      : shopName;
+    const cityName =
+      box.city?.name ||
+      null;
+    const regionName =
+      box.city?.region?.name ||
+      box.route?.region?.name ||
+      null;
+    const routeName = box.route?.name || null;
+
+    const locationParts = [cityName, regionName, routeName].filter(Boolean);
+    const locationLabel = locationParts.length
+      ? locationParts.join(" / ")
+      : "location not set";
+
+    const verb = params.kind === "created" ? "added" : "updated";
+    const changes =
+      params.kind === "updated" && params.changedFields?.length
+        ? ` Changed: ${params.changedFields.slice(0, 8).join(", ")}.`
+        : "";
+
+    const title = `${actorName} ${verb} donation box ${boxLabel}`;
+    const reason = `${actorName} ${verb} donation box ${boxLabel} — shop: ${shopName}${
+      box.shopkeeper ? `, shopkeeper: ${box.shopkeeper}` : ""
+    }, ${cityName ? `city: ${cityName}` : "city: n/a"}${
+      regionName ? `, region: ${regionName}` : ""
+    }${routeName ? `, route: ${routeName}` : ""}.${changes} Managers can review this notice; reconcilers are notified for awareness.`;
+
+    try {
+      return await this.createInformative({
+        subjectType: "donation_box",
+        subjectId: box.id,
+        action,
+        title,
+        reason,
+        payload: {
+          donation_box_id: box.id,
+          shop_name: shopName,
+          shopkeeper: box.shopkeeper || null,
+          box_id_no: box.box_id_no || null,
+          landmark_marketplace: box.landmark_marketplace || null,
+          address: box.address || null,
+          city_id: box.city_id || null,
+          route_id: box.route_id || null,
+          city_name: cityName,
+          region_name: regionName,
+          route_name: routeName,
+          status: box.status || null,
+          kind: params.kind,
+          changed_fields: params.changedFields || [],
+          actor_name: actorName,
+        },
+        subjectMeta: {
+          label: boxLabel,
+          shop_name: shopName,
+          box_id_no: box.box_id_no || null,
+          city_name: cityName,
+          region_name: regionName,
+          route_name: routeName,
+          location_label: locationLabel,
+          actor_name: actorName,
+          kind: params.kind,
+        },
+        requestedById,
+      });
+    } catch (err: any) {
+      console.warn("notifyDonationBoxLogged failed:", err?.message || err);
       return null;
     }
   }
@@ -1399,6 +1653,7 @@ export class OperationalQueriesService {
           removal_date: row.payload.removal_date ?? null,
         },
         currentUser,
+        { skipOperationalNotice: true },
       );
       return;
     }
@@ -1412,7 +1667,12 @@ export class OperationalQueriesService {
         row.subject_id,
         { ...(row.payload || {}) },
         currentUser,
+        { skipOperationalNotice: true },
       );
+      return;
+    }
+    // Free-form manual request — approval is the record; nothing to mutate.
+    if (row.subject_type === "general" && row.action === "manual_request") {
       return;
     }
     throw new BadRequestException(

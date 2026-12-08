@@ -5,7 +5,10 @@ import {
   IsOptional,
   IsString,
   MaxLength,
+  Min,
+  ValidateIf,
 } from "class-validator";
+import { Type } from "class-transformer";
 
 export class CreateOperationalQueryDto {
   @IsString()
@@ -13,8 +16,19 @@ export class CreateOperationalQueryDto {
   @MaxLength(80)
   subject_type: string;
 
+  /**
+   * Required for donation_box / donation subjects.
+   * Optional for general.manual_* (defaults to requester id).
+   */
+  @ValidateIf(
+    (o) =>
+      String(o.subject_type || "").trim() !== "general" ||
+      (o.subject_id != null && o.subject_id !== ""),
+  )
+  @Type(() => Number)
   @IsInt()
-  subject_id: number;
+  @Min(1)
+  subject_id?: number;
 
   @IsString()
   @IsNotEmpty()
@@ -28,11 +42,14 @@ export class CreateOperationalQueryDto {
 
   /** Optional — when omitted, workflow routes to the requester's manager. */
   @IsOptional()
+  @Type(() => Number)
   @IsInt()
+  @Min(1)
   approver_id?: number;
 
+  @IsOptional()
   @IsObject()
-  payload: Record<string, unknown>;
+  payload?: Record<string, unknown>;
 
   @IsOptional()
   @IsString()

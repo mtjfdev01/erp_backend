@@ -43,6 +43,7 @@ import { PermissionsService } from "../permissions/permissions.service";
 import { DataScopeService } from "../permissions/data-scope/data-scope.service";
 import { NotificationsService } from "../notifications/notifications.service";
 import { NotificationType } from "../notifications/entities/notification.entity";
+import { isNotificationFeatureEnabled } from "../notifications/notification-feature-flags";
 import * as fs from "fs";
 import * as path from "path";
 import { TaskApproval } from "./entities/task-approval.entity";
@@ -289,14 +290,18 @@ export class TasksService implements OnModuleInit {
 
     const actorName = this.userDisplayName(actor) || "Someone";
     const stakeholderIds = this.getTaskStakeholderIds(task);
+    const isCompleted =
+      newStatus === TaskStatus.COMPLETED || newStatus === TaskStatus.CLOSED;
 
     await this.sendTaskAppNotification({
       task,
       userIds: stakeholderIds,
       actor,
-      event: "status",
-      title: "Task Status Updated",
-      message: `${actorName} changed status of "${task.title}" from ${oldStatus} to ${newStatus}`,
+      event: isCompleted ? "completed" : "status",
+      title: isCompleted ? "Task Completed" : "Task Status Updated",
+      message: isCompleted
+        ? `${actorName} completed task "${task.title}"`
+        : `${actorName} changed status of "${task.title}" from ${oldStatus} to ${newStatus}`,
       extraMetadata: { from_status: oldStatus, to_status: newStatus },
     });
 
@@ -5899,6 +5904,35 @@ export class TasksService implements OnModuleInit {
         progress: value,
         notes: payload.notes?.slice(0, 120),
       });
+
+      // Feature-flagged: notify task creator when MOV progress advances
+      if (isNotificationFeatureEnabled("NOTIFY_ON_MOV_COMPLETE")) {
+        const creatorId = Number(task.created_by_id);
+        if (Number.isFinite(creatorId) && creatorId > 0) {
+          const actorName = this.userDisplayName(currentUser) || "Someone";
+          await this.sendTaskAppNotification({
+            task,
+            userIds: [creatorId],
+            actor: currentUser,
+            event: "mov_complete",
+            title: "MOV Updated",
+            message: `${actorName} completed MOV progress on "${task.title}" (${value}%)`,
+            extraMetadata: {
+              progress: value,
+              previous_progress: oldProgress,
+            },
+          });
+        }
+      }
+    }
+
+    if (nextStatus !== oldStatus) {
+      await this.sendStatusUpdateNotifications(
+        task,
+        oldStatus,
+        nextStatus,
+        currentUser,
+      );
     }
 
     const refreshed = await this.findOne(id, currentUser);
@@ -6707,6 +6741,57 @@ export class TasksService implements OnModuleInit {
 
     await this.dueReminderRepo.delete(reminder.id);
     return { deleted: true };
+  }
+
+  /**
+   * One day before due date (PKT): notify assignees that the task will be overdue tomorrow.
+   * Intended to run once daily via cron.
+   */
+  async processOverdueTomorrowReminders(): Promise<number> {
+    const todayPkt = formatDateOnlyPkt(new Date());
+    const [y, m, d] = todayPkt.split("-").map(Number);
+    const tomorrow = new Date(Date.UTC(y, m - 1, d));
+    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+    const tomorrowPkt = tomorrow.toISOString().slice(0, 10);
+
+    const tasks = await this.taskRepo
+      .createQueryBuilder("task")
+      .where("task.due_date IS NOT NULL")
+      .andWhere("task.due_date::date = :tomorrowPkt::date", { tomorrowPkt })
+      .andWhere("task.status NOT IN (:...statuses)", {
+        statuses: [
+          TaskStatus.COMPLETED,
+          TaskStatus.CLOSED,
+          TaskStatus.CANCELLED,
+        ],
+      })
+      .getMany();
+
+    let sent = 0;
+    for (const task of tasks) {
+      const assigneeIds = this.normalizeUserIds(
+        Array.isArray(task.assigned_user_ids) && task.assigned_user_ids.length > 0
+          ? task.assigned_user_ids
+          : Array.isArray(task.assigned_users_meta)
+            ? task.assigned_users_meta.map((meta) => meta?.user_id)
+            : [],
+      );
+      if (!assigneeIds.length) continue;
+
+      await this.sendTaskAppNotification({
+        task,
+        userIds: assigneeIds,
+        event: "due_tomorrow",
+        title: "Task Due Tomorrow",
+        message: `Your task "${task.title}" will be overdue tomorrow.`,
+        extraMetadata: {
+          due_date: tomorrowPkt,
+          reminder: "overdue_tomorrow",
+        },
+      });
+      sent += 1;
+    }
+    return sent;
   }
 
   async processDueReminders(): Promise<number> {

@@ -3,6 +3,7 @@ import { DmsService } from "./dms.service";
 import { DmsController } from "./dms.controller";
 import { DonorModule } from "./donor/donor.module";
 import { DonorMergesModule } from "./donor_merges/donor-merges.module";
+import { DonorCsrMigrationsModule } from "./donor_csr_migrations/donor-csr-migrations.module";
 import { UserDonorsModule } from "./user_donors/user_donors.module";
 import { PermissionsModule } from "src/permissions";
 import { JwtModule } from "@nestjs/jwt";
@@ -53,6 +54,7 @@ import { OperationalQueriesModule } from './operational_queries/operational-quer
     PermissionsModule,
     DonorModule,
     DonorMergesModule,
+    DonorCsrMigrationsModule,
     OrganizationsModule,
     AidModule,
     UserDonorsModule,

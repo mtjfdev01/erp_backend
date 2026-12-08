@@ -26,6 +26,6 @@ import { TasksModule } from '../tasks/tasks.module';
   ],
   controllers: [ChatController, ChatPushController],
   providers: [ChatService, ChatPushService, ChatGateway, ChatJwtGuard],
-  exports: [ChatService, ChatGateway, ChatJwtGuard],
+  exports: [ChatService, ChatPushService, ChatGateway, ChatJwtGuard],
 })
 export class ChatModule {}

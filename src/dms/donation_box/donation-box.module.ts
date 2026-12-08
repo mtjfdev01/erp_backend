@@ -18,6 +18,7 @@ import { DonationBoxGeoBackfillService } from "./donation-box-geo-backfill.servi
 import { DonationBoxGeoBackfillRunner } from "./donation-box-geo-backfill.runner";
 import { DonationBoxCollectionMonitorController } from "./collection-monitor/donation-box-collection-monitor.controller";
 import { DonationBoxCollectionMonitorService } from "./collection-monitor/donation-box-collection-monitor.service";
+import { OperationalQueriesModule } from "../operational_queries/operational-queries.module";
 
 @Module({
   imports: [
@@ -38,6 +39,7 @@ import { DonationBoxCollectionMonitorService } from "./collection-monitor/donati
     }),
     PermissionsModule,
     forwardRef(() => DonationBoxDonationModule),
+    forwardRef(() => OperationalQueriesModule),
   ],
   controllers: [
     DonationBoxController,

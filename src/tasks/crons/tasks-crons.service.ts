@@ -22,6 +22,25 @@ export class TasksCronsService {
     }
   }
 
+  /** Assignees: "your task will be overdue tomorrow" */
+  @Cron(CronExpression.EVERY_DAY_AT_9AM, { timeZone: "Asia/Karachi" })
+  async handleOverdueTomorrowReminders() {
+    try {
+      const count = await this.tasksService.processOverdueTomorrowReminders();
+      if (count > 0) {
+        this.logger.log(
+          `Sent overdue-tomorrow reminder(s) for ${count} task(s)`,
+        );
+      }
+    } catch (error) {
+      this.logger.error(
+        `Overdue-tomorrow reminders failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
   @Cron(CronExpression.EVERY_HOUR, { timeZone: "Asia/Karachi" })
   async handleRecurringTaskCutoff() {
     try {

@@ -160,6 +160,7 @@ export class ChatPushService implements OnModuleInit {
 
   /**
    * Send VAPID push to the given users.
+   * Used by ChatTask messages and ERP/DMS in-app notifications.
    * @returns userIds that received at least one successful push (device delivery).
    */
   async notifyUsers(
@@ -170,8 +171,16 @@ export class ChatPushService implements OnModuleInit {
       body?: string;
       tag?: string;
       messageId?: string;
+      /** Absolute or app-relative URL to open on click */
+      url?: string;
+      /** Home / ChatTask tab hint */
+      tab?: string;
+      taskId?: string | number | null;
       /** Per-user total unread counts for home-screen app badge */
       badgeByUserId?: Record<string, number>;
+      /** Override default ChatTask origin (ERP/DMS uses FRONTEND_URL) */
+      appOrigin?: string;
+      iconPath?: string;
     },
   ): Promise<string[]> {
     if (!this.isVapidConfigured || userIds.length === 0) return [];
@@ -188,18 +197,24 @@ export class ChatPushService implements OnModuleInit {
     }
 
     const appOrigin = (
+      options?.appOrigin ||
       process.env.CHAT_APP_URL ||
       process.env.CHATTASK_URL ||
       process.env.FRONTEND_URL ||
       ''
     ).replace(/\/$/, '');
-    const iconPath = '/icons/mtjf-logo-192.png';
+    const iconPath = options?.iconPath || '/icons/mtjf-logo-192.png';
     const iconUrl = appOrigin ? `${appOrigin}${iconPath}` : iconPath;
     const messageId = options?.messageId ? String(options.messageId) : '';
+    const isErpPush = chatId === 'erp' || chatId === 'dms';
     // Unique tag per message so each push stacks as its own notification
     const tag =
       options?.tag ||
       (messageId ? `chat-${chatId}-msg-${messageId}` : `chat-${chatId}-${Date.now()}`);
+
+    const defaultUrl = isErpPush
+      ? options?.url || '/'
+      : `/?tab=chats&chatId=${encodeURIComponent(chatId)}`;
 
     const deliveredUserIds = new Set<string>();
 
@@ -208,17 +223,18 @@ export class ChatPushService implements OnModuleInit {
         const uid = String(subscription.user_id);
         const badgeCount = options?.badgeByUserId?.[uid];
         const payload = JSON.stringify({
-          title: options?.title || 'ChatTask',
-          body: options?.body || 'You have a new message',
-          chatId,
+          title: options?.title || (isErpPush ? 'MTJF ERP' : 'ChatTask'),
+          body: options?.body || 'You have a new notification',
+          chatId: isErpPush ? null : chatId,
           messageId: messageId || null,
-          tab: 'chats',
+          taskId: options?.taskId != null ? String(options.taskId) : null,
+          tab: options?.tab || (isErpPush ? null : 'chats'),
           tag,
           renotify: true,
           icon: iconUrl,
           badge: iconUrl,
           badgeCount: typeof badgeCount === 'number' ? badgeCount : undefined,
-          url: `/?tab=chats&chatId=${encodeURIComponent(chatId)}`,
+          url: options?.url || defaultUrl,
         });
 
         try {

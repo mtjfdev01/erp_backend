@@ -1,4 +1,4 @@
-import { Module, Logger } from "@nestjs/common";
+import { Module, Logger, forwardRef } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 import { NotificationsService } from "./notifications.service";
 import { NotificationsController } from "./notifications.controller";
@@ -7,6 +7,7 @@ import { Notification } from "./entities/notification.entity";
 import { UserNotification } from "./entities/user-notification.entity";
 import { JwtModule } from "@nestjs/jwt";
 import { PermissionsModule } from "../permissions/permissions.module";
+import { ChatModule } from "../chat/chat.module";
 
 @Module({
   imports: [
@@ -16,6 +17,8 @@ import { PermissionsModule } from "../permissions/permissions.module";
       signOptions: { expiresIn: "24h" },
     }),
     PermissionsModule,
+    // VAPID fan-out for offline DMS/ERP clients (shared Chat push subscriptions)
+    forwardRef(() => ChatModule),
   ],
   controllers: [NotificationsController],
   providers: [NotificationsService, NotificationsGateway],
