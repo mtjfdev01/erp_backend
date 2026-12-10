@@ -28,6 +28,7 @@ describe('ChatService.linkMessageToTask', () => {
   const chatGateway = {
     broadcastConversationUpdate: jest.fn(),
     broadcastNewMessage: jest.fn(),
+    broadcastMessageReactionUpdated: jest.fn(),
   };
 
   let service: ChatService;
@@ -96,5 +97,23 @@ describe('ChatService.linkMessageToTask', () => {
       voiceDuration: 4,
     });
     expect(result).not.toHaveProperty('isEncrypted');
+  });
+
+  it('persists a reaction and broadcasts the updated message to participants', async () => {
+    const result = await service.reactToMessage('message-1', '👍', '7');
+
+    expect(messageRepo.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reactions: [{ emoji: '👍', userIds: ['7'] }],
+      }),
+    );
+    expect(chatGateway.broadcastMessageReactionUpdated).toHaveBeenCalledWith(
+      'conversation-1',
+      expect.objectContaining({
+        reactions: [{ emoji: '👍', userIds: ['7'] }],
+      }),
+      ['7', '8'],
+    );
+    expect(result.reactions).toEqual([{ emoji: '👍', userIds: ['7'] }]);
   });
 });

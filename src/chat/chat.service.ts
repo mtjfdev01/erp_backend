@@ -1102,7 +1102,11 @@ export class ChatService implements OnModuleInit {
     msg.reactions = updatedReactions;
     const saved = await this.messageRepo.save(msg);
     const mapped = this.mapMessage(saved);
-    this.chatGateway.broadcastNewMessage(mapped.chatId, mapped);
+    const conversation = await this.conversationRepo.findOne({
+      where: { id: mapped.chatId },
+    });
+    const participantIds = (conversation?.participant_ids || []).map(String);
+    this.chatGateway.broadcastMessageReactionUpdated(mapped.chatId, mapped, participantIds);
     return mapped;
   }
 

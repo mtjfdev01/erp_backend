@@ -337,6 +337,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     });
   }
 
+  broadcastMessageReactionUpdated(
+    conversationId: string,
+    message: any,
+    participantIds: string[] = [],
+  ) {
+    if (!this.server) return;
+
+    let broadcaster = this.server.to(conversationId);
+    for (const participantId of participantIds) {
+      broadcaster = broadcaster.to(`user_${participantId}`);
+    }
+    broadcaster.emit('message_reaction_updated', message);
+  }
+
   /**
    * Broadcasts an unread count reset when a user opens/reads a conversation.
    * Emits to the user's personal room `user_${userId}` so other browser tabs
