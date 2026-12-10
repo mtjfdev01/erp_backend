@@ -3,55 +3,67 @@ import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { ConfigService } from "@nestjs/config";
 import { Donation } from "../../donations/entities/donation.entity";
+import { RecurringDonation } from "../../donations/recurring_donations/entities/recurring-donation.entity";
+import {
+  CollectionStatus,
+  DonationBoxDonation,
+} from "../../dms/donation_box/donation_box_donation/entities/donation_box_donation.entity";
 import { EmailService } from "../../email/email.service";
+
+type CountAmount = { count: number; amount: number };
+type ByDonationType = {
+  zakat: CountAmount;
+  sadqa: CountAmount;
+  general: CountAmount;
+};
+
+export interface ChannelBreakdown {
+  online: CountAmount & { byType: ByDonationType };
+  offline: CountAmount & { byType: ByDonationType };
+  recurring: CountAmount & { byType: ByDonationType };
+  inKind: CountAmount & { byType: ByDonationType };
+}
+
+export interface DonationBoxBreakdown {
+  completed: CountAmount;
+  pending: CountAmount;
+}
 
 export interface DonationReportData {
   period: {
     type: "daily" | "weekly" | "monthly";
     startDate: Date;
     endDate: Date;
+    startTimeLabel: string;
+    endTimeLabel: string;
     label: string;
   };
   summary: {
     totalReceived: {
       count: number;
       amount: number;
-      byType: {
-        zakat: { count: number; amount: number };
-        sadqa: { count: number; amount: number };
-        general: { count: number; amount: number };
-      };
+      byType: ByDonationType;
     };
     totalPending: {
       count: number;
       amount: number;
-      byType: {
-        zakat: { count: number; amount: number };
-        sadqa: { count: number; amount: number };
-        general: { count: number; amount: number };
-      };
+      byType: ByDonationType;
     };
     totalFailed: {
       count: number;
       amount: number;
-      byType: {
-        zakat: { count: number; amount: number };
-        sadqa: { count: number; amount: number };
-        general: { count: number; amount: number };
-      };
+      byType: ByDonationType;
     };
   };
+  byChannel: ChannelBreakdown;
+  donationBox: DonationBoxBreakdown;
   byProject: Array<{
     projectId: string;
     projectName: string;
-    received: { count: number; amount: number };
-    pending: { count: number; amount: number };
-    failed: { count: number; amount: number };
-    byType: {
-      zakat: { count: number; amount: number };
-      sadqa: { count: number; amount: number };
-      general: { count: number; amount: number };
-    };
+    received: CountAmount;
+    pending: CountAmount;
+    failed: CountAmount;
+    byType: ByDonationType;
   }>;
 }
 
@@ -60,6 +72,8 @@ export interface ReportPeriod {
   endDate: Date;
   type: "daily" | "weekly" | "monthly";
   label: string;
+  startTimeLabel?: string;
+  endTimeLabel?: string;
 }
 
 @Injectable()
@@ -83,9 +97,100 @@ export class DonationsReportService {
   constructor(
     @InjectRepository(Donation)
     private donationRepository: Repository<Donation>,
+    @InjectRepository(RecurringDonation)
+    private recurringDonationRepository: Repository<RecurringDonation>,
+    @InjectRepository(DonationBoxDonation)
+    private donationBoxDonationRepository: Repository<DonationBoxDonation>,
     private emailService: EmailService,
     private configService: ConfigService,
   ) {}
+
+  private emptyByType(): ByDonationType {
+    return {
+      zakat: { count: 0, amount: 0 },
+      sadqa: { count: 0, amount: 0 },
+      general: { count: 0, amount: 0 },
+    };
+  }
+
+  private emptyChannelBucket(): CountAmount & { byType: ByDonationType } {
+    return { count: 0, amount: 0, byType: this.emptyByType() };
+  }
+
+  private formatTimeLabel(date: Date): string {
+    return date.toLocaleTimeString("en-US", {
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    });
+  }
+
+  private formatDateLabel(date: Date): string {
+    return date.toLocaleDateString("en-US", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    });
+  }
+
+  private isInKindDonation(donation: Donation): boolean {
+    return (
+      String(donation.donation_method || "")
+        .trim()
+        .toLowerCase() === "in_kind"
+    );
+  }
+
+  /** Website / Stripe / online gateways → online; everything else → offline. */
+  private isOnlineDonation(donation: Donation): boolean {
+    if (this.isInKindDonation(donation)) return false;
+    const source = String(donation.donation_source || "")
+      .trim()
+      .toLowerCase();
+    const method = String(donation.donation_method || "")
+      .trim()
+      .toLowerCase();
+    return (
+      source === "website" ||
+      method === "online" ||
+      method === "stripe" ||
+      method === "stripe_embed"
+    );
+  }
+
+  private bumpSummaryReceived(
+    summary: DonationReportData["summary"],
+    amount: number,
+    donationType: keyof ByDonationType,
+  ) {
+    summary.totalReceived.count++;
+    summary.totalReceived.amount += amount;
+    summary.totalReceived.byType[donationType].count++;
+    summary.totalReceived.byType[donationType].amount += amount;
+  }
+
+  private bumpSummaryPending(
+    summary: DonationReportData["summary"],
+    amount: number,
+    donationType: keyof ByDonationType = "general",
+  ) {
+    summary.totalPending.count++;
+    summary.totalPending.amount += amount;
+    summary.totalPending.byType[donationType].count++;
+    summary.totalPending.byType[donationType].amount += amount;
+  }
+
+  private bumpChannel(
+    bucket: CountAmount & { byType: ByDonationType },
+    amount: number,
+    donationType: keyof ByDonationType,
+  ) {
+    bucket.count++;
+    bucket.amount += amount;
+    bucket.byType[donationType].count++;
+    bucket.byType[donationType].amount += amount;
+  }
 
   /**
    * Get default email recipients from environment variable or fallback to single default
@@ -160,29 +265,29 @@ export class DonationsReportService {
   }
 
   /**
-   * Generate daily report for previous day
-   * When cron runs at 1 AM, it reports the previous day
+   * Generate daily report for previous day (12:00 AM – 11:59 PM local).
+   * When cron runs at 3 AM, it reports the previous calendar day.
    */
   async generateDailyReport(): Promise<DonationReportData> {
-    // Get yesterday's date (previous day)
+    // Yesterday 12:00 AM
     const yesterday = new Date();
     yesterday.setDate(yesterday.getDate() - 1);
     yesterday.setHours(0, 0, 0, 0);
 
-    // End of yesterday (23:59:59.999)
+    // Yesterday 11:59:59.999 PM (end of day)
     const endDate = new Date(yesterday);
     endDate.setHours(23, 59, 59, 999);
+
+    const startTimeLabel = this.formatTimeLabel(yesterday);
+    const endTimeLabel = this.formatTimeLabel(endDate);
 
     const period: ReportPeriod = {
       startDate: yesterday,
       endDate: endDate,
       type: "daily",
-      label: `Daily Report - ${yesterday.toLocaleDateString("en-US", {
-        weekday: "long",
-        year: "numeric",
-        month: "long",
-        day: "numeric",
-      })}`,
+      startTimeLabel,
+      endTimeLabel,
+      label: `Daily Report - ${this.formatDateLabel(yesterday)} (${startTimeLabel} – ${endTimeLabel})`,
     };
 
     return this.generateReport(period);
@@ -221,18 +326,23 @@ export class DonationsReportService {
     previousSunday.setDate(previousMonday.getDate() + 6);
     previousSunday.setHours(23, 59, 59, 999);
 
+    const startTimeLabel = this.formatTimeLabel(previousMonday);
+    const endTimeLabel = this.formatTimeLabel(previousSunday);
+
     const period: ReportPeriod = {
       startDate: previousMonday,
       endDate: previousSunday,
       type: "weekly",
+      startTimeLabel,
+      endTimeLabel,
       label: `Weekly Report - ${previousMonday.toLocaleDateString("en-US", {
         month: "short",
         day: "numeric",
-      })} to ${previousSunday.toLocaleDateString("en-US", {
+      })} ${startTimeLabel} to ${previousSunday.toLocaleDateString("en-US", {
         month: "short",
         day: "numeric",
         year: "numeric",
-      })}`,
+      })} ${endTimeLabel}`,
     };
 
     return this.generateReport(period);
@@ -259,17 +369,22 @@ export class DonationsReportService {
     );
     firstDayOfPreviousMonth.setHours(0, 0, 0, 0);
 
+    const startTimeLabel = this.formatTimeLabel(firstDayOfPreviousMonth);
+    const endTimeLabel = this.formatTimeLabel(lastDayOfPreviousMonth);
+
     const period: ReportPeriod = {
       startDate: firstDayOfPreviousMonth,
       endDate: lastDayOfPreviousMonth,
       type: "monthly",
+      startTimeLabel,
+      endTimeLabel,
       label: `Monthly Report - ${firstDayOfPreviousMonth.toLocaleDateString(
         "en-US",
         {
           month: "long",
           year: "numeric",
         },
-      )}`,
+      )} (${startTimeLabel} – ${endTimeLabel})`,
     };
 
     return this.generateReport(period);
@@ -283,11 +398,15 @@ export class DonationsReportService {
     endDate: Date,
     type: "daily" | "weekly" | "monthly" = "daily",
   ): Promise<DonationReportData> {
+    const startTimeLabel = this.formatTimeLabel(startDate);
+    const endTimeLabel = this.formatTimeLabel(endDate);
     const period: ReportPeriod = {
       startDate,
       endDate,
       type,
-      label: `Custom Report - ${startDate.toLocaleDateString()} to ${endDate.toLocaleDateString()}`,
+      startTimeLabel,
+      endTimeLabel,
+      label: `Custom Report - ${startDate.toLocaleDateString()} ${startTimeLabel} to ${endDate.toLocaleDateString()} ${endTimeLabel}`,
     };
 
     return this.generateReport(period);
@@ -329,36 +448,36 @@ export class DonationsReportService {
         totalReceived: {
           count: 0,
           amount: 0,
-          byType: {
-            zakat: { count: 0, amount: 0 },
-            sadqa: { count: 0, amount: 0 },
-            general: { count: 0, amount: 0 },
-          },
+          byType: this.emptyByType(),
         },
         totalPending: {
           count: 0,
           amount: 0,
-          byType: {
-            zakat: { count: 0, amount: 0 },
-            sadqa: { count: 0, amount: 0 },
-            general: { count: 0, amount: 0 },
-          },
+          byType: this.emptyByType(),
         },
         totalFailed: {
           count: 0,
           amount: 0,
-          byType: {
-            zakat: { count: 0, amount: 0 },
-            sadqa: { count: 0, amount: 0 },
-            general: { count: 0, amount: 0 },
-          },
+          byType: this.emptyByType(),
         },
+      };
+
+      const byChannel: ChannelBreakdown = {
+        online: this.emptyChannelBucket(),
+        offline: this.emptyChannelBucket(),
+        recurring: this.emptyChannelBucket(),
+        inKind: this.emptyChannelBucket(),
+      };
+
+      const donationBox: DonationBoxBreakdown = {
+        completed: { count: 0, amount: 0 },
+        pending: { count: 0, amount: 0 },
       };
 
       // Initialize project data
       const projectData = new Map<string, any>();
 
-      // Process each donation
+      // Process each donation (online / offline / in-kind)
       for (const donation of allDonations) {
         // Handle null/undefined amounts properly (0 is a valid amount)
         const amount = donation.amount ?? 0;
@@ -370,6 +489,13 @@ export class DonationsReportService {
         const projectId =
           donation.project_name || donation.project_id || "other";
         const projectName = this.getProjectName(projectId);
+        const channelKey: keyof ChannelBreakdown = this.isInKindDonation(
+          donation,
+        )
+          ? "inKind"
+          : this.isOnlineDonation(donation)
+            ? "online"
+            : "offline";
 
         // Initialize project if not exists
         if (!projectData.has(projectId)) {
@@ -379,11 +505,7 @@ export class DonationsReportService {
             received: { count: 0, amount: 0 },
             pending: { count: 0, amount: 0 },
             failed: { count: 0, amount: 0 },
-            byType: {
-              zakat: { count: 0, amount: 0 },
-              sadqa: { count: 0, amount: 0 },
-              general: { count: 0, amount: 0 },
-            },
+            byType: this.emptyByType(),
           });
         }
 
@@ -391,20 +513,15 @@ export class DonationsReportService {
 
         // Update summary and project data based on status
         if (status === "completed") {
-          summary.totalReceived.count++;
-          summary.totalReceived.amount += amount;
-          summary.totalReceived.byType[donationType].count++;
-          summary.totalReceived.byType[donationType].amount += amount;
+          this.bumpSummaryReceived(summary, amount, donationType);
+          this.bumpChannel(byChannel[channelKey], amount, donationType);
 
           project.received.count++;
           project.received.amount += amount;
           project.byType[donationType].count++;
           project.byType[donationType].amount += amount;
         } else if (status === "pending" || status === "registered") {
-          summary.totalPending.count++;
-          summary.totalPending.amount += amount;
-          summary.totalPending.byType[donationType].count++;
-          summary.totalPending.byType[donationType].amount += amount;
+          this.bumpSummaryPending(summary, amount, donationType);
 
           project.pending.count++;
           project.pending.amount += amount;
@@ -424,24 +541,90 @@ export class DonationsReportService {
         // Note: Other statuses (cancelled, etc.) are not counted in any category
       }
 
+      // Paid recurring installments — channel + included in summary Received
+      const paidInstallments = await this.recurringDonationRepository
+        .createQueryBuilder("inst")
+        .where("inst.record_type = :installmentType", {
+          installmentType: "installment",
+        })
+        .andWhere("inst.is_archived = false")
+        .andWhere(
+          "LOWER(COALESCE(inst.status, '')) IN (:...paidStatuses)",
+          { paidStatuses: ["completed", "paid", "success"] },
+        )
+        .andWhere(
+          "DATE(COALESCE(inst.paid_at, inst.created_at)) BETWEEN :startDate AND :endDate",
+          { startDate: startDateStr, endDate: endDateStr },
+        )
+        .getMany();
+
+      for (const inst of paidInstallments) {
+        const amount = inst.amount ?? 0;
+        const donationType = this.getDonationType(inst.donation_type);
+        this.bumpChannel(byChannel.recurring, amount, donationType);
+        this.bumpSummaryReceived(summary, amount, donationType);
+      }
+
+      // Donation box collections — completed (verified/deposited) + pending
+      const boxCollections = await this.donationBoxDonationRepository
+        .createQueryBuilder("box")
+        .where("box.is_archived = false")
+        .andWhere("box.collection_date BETWEEN :startDate AND :endDate", {
+          startDate: startDateStr,
+          endDate: endDateStr,
+        })
+        .andWhere("box.status NOT IN (:...excludedBoxStatuses)", {
+          excludedBoxStatuses: [
+            CollectionStatus.CANCELLED,
+            CollectionStatus.REJECTED,
+          ],
+        })
+        .getMany();
+
+      for (const collection of boxCollections) {
+        const amount = Number(collection.collection_amount) || 0;
+        const status = String(collection.status || "").toLowerCase();
+        if (
+          status === CollectionStatus.VERIFIED ||
+          status === CollectionStatus.DEPOSITED
+        ) {
+          donationBox.completed.count++;
+          donationBox.completed.amount += amount;
+          this.bumpSummaryReceived(summary, amount, "general");
+        } else if (status === CollectionStatus.PENDING) {
+          donationBox.pending.count++;
+          donationBox.pending.amount += amount;
+          this.bumpSummaryPending(summary, amount, "general");
+        }
+      }
+
       // Convert project map to array and sort by project name
       const byProject = Array.from(projectData.values()).sort((a, b) =>
         a.projectName.localeCompare(b.projectName),
       );
+
+      const startTimeLabel =
+        period.startTimeLabel || this.formatTimeLabel(period.startDate);
+      const endTimeLabel =
+        period.endTimeLabel || this.formatTimeLabel(period.endDate);
 
       const reportData: DonationReportData = {
         period: {
           type: period.type,
           startDate: period.startDate,
           endDate: period.endDate,
+          startTimeLabel,
+          endTimeLabel,
           label: period.label,
         },
         summary,
+        byChannel,
+        donationBox,
         byProject,
       };
 
       this.logger.log(
-        `Report generated successfully: ${summary.totalReceived.count} received, ${summary.totalPending.count} pending, ${summary.totalFailed.count} failed`,
+        `Report generated successfully: ${summary.totalReceived.count} received, ${summary.totalPending.count} pending, ${summary.totalFailed.count} failed | online=${byChannel.online.amount} offline=${byChannel.offline.amount} recurring=${byChannel.recurring.amount} inKind=${byChannel.inKind.amount} boxCompleted=${donationBox.completed.amount} boxPending=${donationBox.pending.amount}`,
       );
 
       return reportData;
@@ -605,8 +788,30 @@ export class DonationsReportService {
   /**
    * Generate HTML email content
    */
+  private hasAmount(bucket: CountAmount): boolean {
+    return (Number(bucket?.amount) || 0) > 0 || (Number(bucket?.count) || 0) > 0;
+  }
+
+  private renderMetricCard(opts: {
+    title: string;
+    amount: number;
+    countLabel: string;
+    borderColor: string;
+    amountColor: string;
+  }): string {
+    return `
+      <td style="background-color: #ffffff; padding: 20px; border-radius: 8px; border-left: 4px solid ${opts.borderColor}; box-shadow: 0 2px 4px rgba(0,0,0,0.1); vertical-align: top;">
+        <h3 style="margin: 0 0 12px 0; font-size: 16px; font-weight: 600;">${opts.title}</h3>
+        <div style="font-size: 22px; font-weight: bold; color: ${opts.amountColor}; margin: 8px 0;">${new Intl.NumberFormat(
+          "en-PK",
+          { style: "currency", currency: "PKR", minimumFractionDigits: 0 },
+        ).format(opts.amount)}</div>
+        <div style="font-size: 14px; color: #666; margin-top: 8px;">${opts.countLabel}</div>
+      </td>`;
+  }
+
   private generateReportEmailHtml(reportData: DonationReportData): string {
-    const { period, summary, byProject } = reportData;
+    const { period, summary, byProject, byChannel, donationBox } = reportData;
 
     const formatCurrency = (amount: number) => {
       return new Intl.NumberFormat("en-PK", {
@@ -615,6 +820,231 @@ export class DonationsReportService {
         minimumFractionDigits: 0,
       }).format(amount);
     };
+
+    const summaryCards: string[] = [];
+    if (this.hasAmount(summary.totalReceived)) {
+      summaryCards.push(
+        this.renderMetricCard({
+          title: "✅ Received (Completed)",
+          amount: summary.totalReceived.amount,
+          countLabel: `${summary.totalReceived.count} entries`,
+          borderColor: "#28a745",
+          amountColor: "#28a745",
+        }),
+      );
+    }
+    if (this.hasAmount(summary.totalPending)) {
+      summaryCards.push(
+        this.renderMetricCard({
+          title: "⏳ Pending",
+          amount: summary.totalPending.amount,
+          countLabel: `${summary.totalPending.count} entries`,
+          borderColor: "#ffc107",
+          amountColor: "#ffc107",
+        }),
+      );
+    }
+    if (this.hasAmount(summary.totalFailed)) {
+      summaryCards.push(
+        this.renderMetricCard({
+          title: "❌ Failed",
+          amount: summary.totalFailed.amount,
+          countLabel: `${summary.totalFailed.count} donations`,
+          borderColor: "#dc3545",
+          amountColor: "#dc3545",
+        }),
+      );
+    }
+
+    const summarySection =
+      summaryCards.length > 0
+        ? `
+            <div class="section">
+              <h2>Summary</h2>
+              <p style="margin: 0 0 12px 0; font-size: 13px; color: #666;">Received includes completed donations, paid recurring installments, verified/deposited donation-box collections, and completed in-kind.</p>
+              <table class="summary-grid" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 15px;">
+                <tr>${summaryCards.join("")}</tr>
+              </table>
+            </div>`
+        : "";
+
+    const channelCards: string[] = [];
+    if (this.hasAmount(byChannel.online)) {
+      channelCards.push(
+        this.renderMetricCard({
+          title: "🌐 Online",
+          amount: byChannel.online.amount,
+          countLabel: `${byChannel.online.count} completed`,
+          borderColor: "#17a2b8",
+          amountColor: "#17a2b8",
+        }),
+      );
+    }
+    if (this.hasAmount(byChannel.offline)) {
+      channelCards.push(
+        this.renderMetricCard({
+          title: "🏢 Offline",
+          amount: byChannel.offline.amount,
+          countLabel: `${byChannel.offline.count} completed`,
+          borderColor: "#6f42c1",
+          amountColor: "#6f42c1",
+        }),
+      );
+    }
+    if (this.hasAmount(byChannel.recurring)) {
+      channelCards.push(
+        this.renderMetricCard({
+          title: "🔄 Recurring",
+          amount: byChannel.recurring.amount,
+          countLabel: `${byChannel.recurring.count} paid installments`,
+          borderColor: "#fd7e14",
+          amountColor: "#fd7e14",
+        }),
+      );
+    }
+    if (this.hasAmount(byChannel.inKind)) {
+      channelCards.push(
+        this.renderMetricCard({
+          title: "🎁 In-Kind",
+          amount: byChannel.inKind.amount,
+          countLabel: `${byChannel.inKind.count} completed`,
+          borderColor: "#20c997",
+          amountColor: "#20c997",
+        }),
+      );
+    }
+
+    const channelSection =
+      channelCards.length > 0
+        ? `
+            <div class="section">
+              <h2>By Channel</h2>
+              <table class="summary-grid" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 15px;">
+                <tr>${channelCards.join("")}</tr>
+              </table>
+            </div>`
+        : "";
+
+    const boxCards: string[] = [];
+    if (this.hasAmount(donationBox.completed)) {
+      boxCards.push(
+        this.renderMetricCard({
+          title: "✅ Completed (Verified / Deposited)",
+          amount: donationBox.completed.amount,
+          countLabel: `${donationBox.completed.count} collections`,
+          borderColor: "#28a745",
+          amountColor: "#28a745",
+        }),
+      );
+    }
+    if (this.hasAmount(donationBox.pending)) {
+      boxCards.push(
+        this.renderMetricCard({
+          title: "⏳ Pending",
+          amount: donationBox.pending.amount,
+          countLabel: `${donationBox.pending.count} collections`,
+          borderColor: "#ffc107",
+          amountColor: "#ffc107",
+        }),
+      );
+    }
+
+    const donationBoxSection =
+      boxCards.length > 0
+        ? `
+            <div class="section">
+              <h2>Donation Box Collections</h2>
+              <table class="summary-grid" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 15px;">
+                <tr>${boxCards.join("")}</tr>
+              </table>
+            </div>`
+        : "";
+
+    const typeHasData = (key: keyof ByDonationType) =>
+      summary.totalReceived.byType[key].amount > 0 ||
+      summary.totalReceived.byType[key].count > 0 ||
+      summary.totalPending.byType[key].amount > 0 ||
+      summary.totalPending.byType[key].count > 0 ||
+      summary.totalFailed.byType[key].amount > 0 ||
+      summary.totalFailed.byType[key].count > 0;
+
+    const typeCards: string[] = [];
+    const typeMeta: Array<{
+      key: keyof ByDonationType;
+      label: string;
+      color: string;
+    }> = [
+      { key: "zakat", label: "Zakat", color: "#17a2b8" },
+      { key: "sadqa", label: "Sadqa", color: "#6f42c1" },
+      { key: "general", label: "General", color: "#fd7e14" },
+    ];
+    for (const meta of typeMeta) {
+      if (!typeHasData(meta.key)) continue;
+      typeCards.push(`
+        <td style="background-color: #ffffff; padding: 20px; border-radius: 8px; border-left: 4px solid ${meta.color}; box-shadow: 0 2px 4px rgba(0,0,0,0.1); vertical-align: top;">
+          <strong style="display: block; margin-bottom: 12px; font-size: 18px; color: #2c5aa0; font-weight: 600;">${meta.label}</strong>
+          <div style="font-size: 14px; line-height: 1.8; color: #333;">
+            <div><span style="font-weight: 600; color: #555;">Received:</span> ${formatCurrency(summary.totalReceived.byType[meta.key].amount)} (${summary.totalReceived.byType[meta.key].count})</div>
+            <div><span style="font-weight: 600; color: #555;">Pending:</span> ${formatCurrency(summary.totalPending.byType[meta.key].amount)} (${summary.totalPending.byType[meta.key].count})</div>
+            <div><span style="font-weight: 600; color: #555;">Failed:</span> ${formatCurrency(summary.totalFailed.byType[meta.key].amount)} (${summary.totalFailed.byType[meta.key].count})</div>
+          </div>
+        </td>`);
+    }
+
+    const typeSection =
+      typeCards.length > 0
+        ? `
+            <div class="section">
+              <h2>By Donation Type</h2>
+              <table class="type-breakdown" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 15px;">
+                <tr>${typeCards.join("")}</tr>
+              </table>
+            </div>`
+        : "";
+
+    const projectsWithData = byProject.filter(
+      (p) =>
+        p.received.amount > 0 ||
+        p.pending.amount > 0 ||
+        p.failed.amount > 0 ||
+        p.received.count > 0 ||
+        p.pending.count > 0 ||
+        p.failed.count > 0,
+    );
+
+    const programsSection =
+      projectsWithData.length > 0
+        ? `
+            <div class="section">
+              <h2>By Programs</h2>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Project</th>
+                    <th>Received</th>
+                    <th>Pending</th>
+                    <th>Failed</th>
+                    <th>Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${projectsWithData
+                    .map(
+                      (project) => `
+                    <tr>
+                      <td><strong>${project.projectName}</strong></td>
+                      <td>${formatCurrency(project.received.amount)}<br><small>(${project.received.count})</small></td>
+                      <td>${formatCurrency(project.pending.amount)}<br><small>(${project.pending.count})</small></td>
+                      <td>${formatCurrency(project.failed.amount)}<br><small>(${project.failed.count})</small></td>
+                      <td><strong>${formatCurrency(project.received.amount + project.pending.amount + project.failed.amount)}</strong></td>
+                    </tr>
+                  `,
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>`
+        : "";
 
     return `
       <!DOCTYPE html>
@@ -630,121 +1060,14 @@ export class DonationsReportService {
           .content { padding: 20px; background-color: #f9f9f9; }
           .section { background-color: white; padding: 20px; margin: 20px 0; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
           .section h2 { color: #2c5aa0; margin-top: 0; }
-          .section h3 { color: #2c5aa0; margin-top: 30px; margin-bottom: 15px; }
-          
-          /* Summary Grid - Table-based for email client compatibility */
-          .summary-grid { 
-            width: 100%; 
-            margin: 20px 0; 
-            border-collapse: separate;
-            border-spacing: 15px;
-          }
-          .summary-grid td {
-            width: 33.33%;
-            vertical-align: top;
-          }
-          .summary-card { 
-            background-color: #ffffff; 
-            padding: 20px; 
-            border-radius: 8px; 
-            border-left: 4px solid #2c5aa0;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-          }
-          .summary-card.received { border-left-color: #28a745; }
-          .summary-card.pending { border-left-color: #ffc107; }
-          .summary-card.failed { border-left-color: #dc3545; }
-          .summary-card h3 { margin: 0 0 12px 0; font-size: 16px; font-weight: 600; }
-          .summary-card .amount { font-size: 24px; font-weight: bold; color: #2c5aa0; margin: 8px 0; }
-          .summary-card.received .amount { color: #28a745; }
-          .summary-card.pending .amount { color: #ffc107; }
-          .summary-card.failed .amount { color: #dc3545; }
-          .summary-card .count { font-size: 14px; color: #666; margin-top: 8px; }
-          
-          /* Type Breakdown - Table-based for email client compatibility */
-          .type-breakdown { 
-            width: 100%; 
-            margin-top: 20px; 
-            border-collapse: separate;
-            border-spacing: 15px;
-          }
-          .type-breakdown td {
-            width: 33.33%;
-            vertical-align: top;
-          }
-          .type-card { 
-            background-color: #ffffff; 
-            padding: 20px; 
-            border-radius: 8px; 
-            border-left: 4px solid #2c5aa0;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-          }
-          .type-card.zakat { border-left-color: #17a2b8; }
-          .type-card.sadqa { border-left-color: #6f42c1; }
-          .type-card.general { border-left-color: #fd7e14; }
-          .type-card strong { 
-            display: block; 
-            margin-bottom: 12px; 
-            font-size: 18px; 
-            color: #2c5aa0;
-            font-weight: 600;
-          }
-          .type-card .type-detail { 
-            font-size: 14px; 
-            line-height: 1.8;
-            color: #333;
-          }
-          .type-card .type-detail .status-label { 
-            font-weight: 600; 
-            color: #555;
-          }
-          
+          .summary-grid, .type-breakdown { width: 100%; margin: 20px 0; border-collapse: separate; border-spacing: 15px; }
+          .summary-grid td, .type-breakdown td { vertical-align: top; }
           table { width: 100%; border-collapse: collapse; margin: 20px 0; }
           table th, table td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; }
           table th { background-color: #2c5aa0; color: white; }
-          table tr:hover { background-color: #f5f5f5; }
-          
           .footer { text-align: center; padding: 20px; font-size: 12px; color: #666; }
-          
-          /* Mobile Responsive Styles - Using max-width for email clients */
           @media only screen and (max-width: 600px) {
-            .container { padding: 10px !important; }
-            .content { padding: 15px !important; }
-            .section { padding: 15px !important; margin: 15px 0 !important; }
-            
-            /* Stack cards vertically on mobile - table cells become block */
-            .summary-grid td,
-            .type-breakdown td { 
-              display: block !important;
-              width: 100% !important;
-              margin-bottom: 15px !important;
-            }
-            
-            .summary-card,
-            .type-card { 
-              padding: 18px !important; 
-              margin-bottom: 15px !important;
-            }
-            
-            .summary-card .amount { 
-              font-size: 22px !important; 
-            }
-            
-            table { 
-              font-size: 14px !important; 
-            }
-            
-            table th, table td { 
-              padding: 8px !important; 
-            }
-          }
-          
-          @media only screen and (max-width: 480px) {
-            .header { padding: 15px !important; }
-            .header h1 { font-size: 20px !important; }
-            .summary-card h3 { font-size: 14px !important; }
-            .summary-card .amount { font-size: 20px !important; }
-            .type-card strong { font-size: 16px !important; }
-            .type-card .type-detail { font-size: 12px !important; }
+            .summary-grid td, .type-breakdown td { display: block !important; width: 100% !important; margin-bottom: 15px !important; }
           }
         </style>
       </head>
@@ -753,96 +1076,15 @@ export class DonationsReportService {
           <div class="header">
             <h1>📊 Donations Report</h1>
             <p>${period.label}</p>
+            <p style="margin: 8px 0 0 0; font-size: 14px; opacity: 0.95;">Window: ${period.startTimeLabel} – ${period.endTimeLabel}</p>
           </div>
-          
           <div class="content">
-            <!-- Summary Section -->
-            <div class="section">
-              <h2>Summary</h2>
-              <table class="summary-grid" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 15px;">
-                <tr>
-                  <td class="summary-card received" style="width: 33.33%; background-color: #ffffff; padding: 20px; border-radius: 8px; border-left: 4px solid #28a745; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <h3 style="margin: 0 0 12px 0; font-size: 16px; font-weight: 600;">✅ Received (Completed)</h3>
-                    <div class="amount" style="font-size: 24px; font-weight: bold; color: #28a745; margin: 8px 0;">${formatCurrency(summary.totalReceived.amount)}</div>
-                    <div class="count" style="font-size: 14px; color: #666; margin-top: 8px;">${summary.totalReceived.count} donations</div>
-                  </td>
-                  <td class="summary-card pending" style="width: 33.33%; background-color: #ffffff; padding: 20px; border-radius: 8px; border-left: 4px solid #ffc107; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <h3 style="margin: 0 0 12px 0; font-size: 16px; font-weight: 600;">⏳ Pending</h3>
-                    <div class="amount" style="font-size: 24px; font-weight: bold; color: #ffc107; margin: 8px 0;">${formatCurrency(summary.totalPending.amount)}</div>
-                    <div class="count" style="font-size: 14px; color: #666; margin-top: 8px;">${summary.totalPending.count} donations</div>
-                  </td>
-                  <td class="summary-card failed" style="width: 33.33%; background-color: #ffffff; padding: 20px; border-radius: 8px; border-left: 4px solid #dc3545; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <h3 style="margin: 0 0 12px 0; font-size: 16px; font-weight: 600;">❌ Failed</h3>
-                    <div class="amount" style="font-size: 24px; font-weight: bold; color: #dc3545; margin: 8px 0;">${formatCurrency(summary.totalFailed.amount)}</div>
-                    <div class="count" style="font-size: 14px; color: #666; margin-top: 8px;">${summary.totalFailed.count} donations</div>
-                  </td>
-                </tr>
-              </table>
-
-              <!-- Type Breakdown -->
-              <h3>By Donation Type</h3>
-              <table class="type-breakdown" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 15px;">
-                <tr>
-                  <td class="type-card zakat" style="width: 33.33%; background-color: #ffffff; padding: 20px; border-radius: 8px; border-left: 4px solid #17a2b8; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <strong style="display: block; margin-bottom: 12px; font-size: 18px; color: #2c5aa0; font-weight: 600;">Zakat</strong>
-                    <div class="type-detail" style="font-size: 14px; line-height: 1.8; color: #333;">
-                      <div><span style="font-weight: 600; color: #555;">Received:</span> ${formatCurrency(summary.totalReceived.byType.zakat.amount)} (${summary.totalReceived.byType.zakat.count})</div>
-                      <div><span style="font-weight: 600; color: #555;">Pending:</span> ${formatCurrency(summary.totalPending.byType.zakat.amount)} (${summary.totalPending.byType.zakat.count})</div>
-                      <div><span style="font-weight: 600; color: #555;">Failed:</span> ${formatCurrency(summary.totalFailed.byType.zakat.amount)} (${summary.totalFailed.byType.zakat.count})</div>
-                    </div>
-                  </td>
-                  <td class="type-card sadqa" style="width: 33.33%; background-color: #ffffff; padding: 20px; border-radius: 8px; border-left: 4px solid #6f42c1; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <strong style="display: block; margin-bottom: 12px; font-size: 18px; color: #2c5aa0; font-weight: 600;">Sadqa</strong>
-                    <div class="type-detail" style="font-size: 14px; line-height: 1.8; color: #333;">
-                      <div><span style="font-weight: 600; color: #555;">Received:</span> ${formatCurrency(summary.totalReceived.byType.sadqa.amount)} (${summary.totalReceived.byType.sadqa.count})</div>
-                      <div><span style="font-weight: 600; color: #555;">Pending:</span> ${formatCurrency(summary.totalPending.byType.sadqa.amount)} (${summary.totalPending.byType.sadqa.count})</div>
-                      <div><span style="font-weight: 600; color: #555;">Failed:</span> ${formatCurrency(summary.totalFailed.byType.sadqa.amount)} (${summary.totalFailed.byType.sadqa.count})</div>
-                    </div>
-                  </td>
-                  <td class="type-card general" style="width: 33.33%; background-color: #ffffff; padding: 20px; border-radius: 8px; border-left: 4px solid #fd7e14; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-                    <strong style="display: block; margin-bottom: 12px; font-size: 18px; color: #2c5aa0; font-weight: 600;">General</strong>
-                    <div class="type-detail" style="font-size: 14px; line-height: 1.8; color: #333;">
-                      <div><span style="font-weight: 600; color: #555;">Received:</span> ${formatCurrency(summary.totalReceived.byType.general.amount)} (${summary.totalReceived.byType.general.count})</div>
-                      <div><span style="font-weight: 600; color: #555;">Pending:</span> ${formatCurrency(summary.totalPending.byType.general.amount)} (${summary.totalPending.byType.general.count})</div>
-                      <div><span style="font-weight: 600; color: #555;">Failed:</span> ${formatCurrency(summary.totalFailed.byType.general.amount)} (${summary.totalFailed.byType.general.count})</div>
-                    </div>
-                  </td>
-                </tr>
-              </table>
-            </div>
-
-            <!-- Project Breakdown -->
-            <div class="section">
-              <h2>By Programs</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Project</th>
-                    <th>Received</th>
-                    <th>Pending</th>
-                    <th>Failed</th>
-                    <th>Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${byProject
-                    .map(
-                      (project) => `
-                    <tr>
-                      <td><strong>${project.projectName}</strong></td>
-                      <td>${formatCurrency(project.received.amount)}<br><small>(${project.received.count})</small></td>
-                      <td>${formatCurrency(project.pending.amount)}<br><small>(${project.pending.count})</small></td>
-                      <td>${formatCurrency(project.failed.amount)}<br><small>(${project.failed.count})</small></td>
-                      <td><strong>${formatCurrency(project.received.amount + project.pending.amount + project.failed.amount)}</strong></td>
-                    </tr>
-                  `,
-                    )
-                    .join("")}
-                </tbody>
-              </table>
-            </div>
+            ${summarySection}
+            ${channelSection}
+            ${donationBoxSection}
+            ${typeSection}
+            ${programsSection}
           </div>
-          
           <div class="footer">
             <p>This is an automated report generated by MTJ Foundation ERP System.</p>
             <p>&copy; ${new Date().getFullYear()} MTJ Foundation. All rights reserved.</p>
@@ -857,7 +1099,7 @@ export class DonationsReportService {
    * Generate text email content
    */
   private generateReportEmailText(reportData: DonationReportData): string {
-    const { period, summary, byProject } = reportData;
+    const { period, summary, byProject, byChannel, donationBox } = reportData;
 
     const formatCurrency = (amount: number) => {
       return new Intl.NumberFormat("en-PK", {
@@ -869,38 +1111,111 @@ export class DonationsReportService {
 
     let text = `DONATIONS REPORT\n`;
     text += `${period.label}\n`;
+    text += `Window: ${period.startTimeLabel} – ${period.endTimeLabel}\n`;
     text += `\n${"=".repeat(50)}\n\n`;
 
-    text += `SUMMARY\n`;
+    text += `SUMMARY (includes recurring + donation box + in-kind)\n`;
     text += `--------\n`;
-    text += `Received: ${formatCurrency(summary.totalReceived.amount)} (${summary.totalReceived.count} donations)\n`;
-    text += `Pending: ${formatCurrency(summary.totalPending.amount)} (${summary.totalPending.count} donations)\n`;
-    text += `Failed: ${formatCurrency(summary.totalFailed.amount)} (${summary.totalFailed.count} donations)\n\n`;
+    if (this.hasAmount(summary.totalReceived)) {
+      text += `Received: ${formatCurrency(summary.totalReceived.amount)} (${summary.totalReceived.count} entries)\n`;
+    }
+    if (this.hasAmount(summary.totalPending)) {
+      text += `Pending: ${formatCurrency(summary.totalPending.amount)} (${summary.totalPending.count} entries)\n`;
+    }
+    if (this.hasAmount(summary.totalFailed)) {
+      text += `Failed: ${formatCurrency(summary.totalFailed.amount)} (${summary.totalFailed.count} donations)\n`;
+    }
+    text += `\n`;
 
-    text += `BY DONATION TYPE\n`;
-    text += `----------------\n`;
-    text += `Zakat:\n`;
-    text += `  Received: ${formatCurrency(summary.totalReceived.byType.zakat.amount)} (${summary.totalReceived.byType.zakat.count})\n`;
-    text += `  Pending: ${formatCurrency(summary.totalPending.byType.zakat.amount)} (${summary.totalPending.byType.zakat.count})\n`;
-    text += `  Failed: ${formatCurrency(summary.totalFailed.byType.zakat.amount)} (${summary.totalFailed.byType.zakat.count})\n\n`;
-    text += `Sadqa:\n`;
-    text += `  Received: ${formatCurrency(summary.totalReceived.byType.sadqa.amount)} (${summary.totalReceived.byType.sadqa.count})\n`;
-    text += `  Pending: ${formatCurrency(summary.totalPending.byType.sadqa.amount)} (${summary.totalPending.byType.sadqa.count})\n`;
-    text += `  Failed: ${formatCurrency(summary.totalFailed.byType.sadqa.amount)} (${summary.totalFailed.byType.sadqa.count})\n\n`;
-    text += `General:\n`;
-    text += `  Received: ${formatCurrency(summary.totalReceived.byType.general.amount)} (${summary.totalReceived.byType.general.count})\n`;
-    text += `  Pending: ${formatCurrency(summary.totalPending.byType.general.amount)} (${summary.totalPending.byType.general.count})\n`;
-    text += `  Failed: ${formatCurrency(summary.totalFailed.byType.general.amount)} (${summary.totalFailed.byType.general.count})\n\n`;
+    const channelLines: string[] = [];
+    if (this.hasAmount(byChannel.online)) {
+      channelLines.push(
+        `Online: ${formatCurrency(byChannel.online.amount)} (${byChannel.online.count} completed)`,
+      );
+    }
+    if (this.hasAmount(byChannel.offline)) {
+      channelLines.push(
+        `Offline: ${formatCurrency(byChannel.offline.amount)} (${byChannel.offline.count} completed)`,
+      );
+    }
+    if (this.hasAmount(byChannel.recurring)) {
+      channelLines.push(
+        `Recurring: ${formatCurrency(byChannel.recurring.amount)} (${byChannel.recurring.count} paid installments)`,
+      );
+    }
+    if (this.hasAmount(byChannel.inKind)) {
+      channelLines.push(
+        `In-Kind: ${formatCurrency(byChannel.inKind.amount)} (${byChannel.inKind.count} completed)`,
+      );
+    }
+    if (channelLines.length) {
+      text += `BY CHANNEL\n`;
+      text += `----------\n`;
+      text += `${channelLines.join("\n")}\n\n`;
+    }
 
-    text += `BY PROJECT\n`;
-    text += `----------\n`;
-    byProject.forEach((project) => {
-      text += `${project.projectName}:\n`;
-      text += `  Received: ${formatCurrency(project.received.amount)} (${project.received.count})\n`;
-      text += `  Pending: ${formatCurrency(project.pending.amount)} (${project.pending.count})\n`;
-      text += `  Failed: ${formatCurrency(project.failed.amount)} (${project.failed.count})\n`;
-      text += `  Total: ${formatCurrency(project.received.amount + project.pending.amount + project.failed.amount)}\n\n`;
-    });
+    const boxLines: string[] = [];
+    if (this.hasAmount(donationBox.completed)) {
+      boxLines.push(
+        `Completed (verified/deposited): ${formatCurrency(donationBox.completed.amount)} (${donationBox.completed.count})`,
+      );
+    }
+    if (this.hasAmount(donationBox.pending)) {
+      boxLines.push(
+        `Pending: ${formatCurrency(donationBox.pending.amount)} (${donationBox.pending.count})`,
+      );
+    }
+    if (boxLines.length) {
+      text += `DONATION BOX COLLECTIONS\n`;
+      text += `------------------------\n`;
+      text += `${boxLines.join("\n")}\n\n`;
+    }
+
+    const typeKeys: Array<keyof ByDonationType> = ["zakat", "sadqa", "general"];
+    const typeBlocks: string[] = [];
+    for (const key of typeKeys) {
+      const hasType =
+        summary.totalReceived.byType[key].amount > 0 ||
+        summary.totalReceived.byType[key].count > 0 ||
+        summary.totalPending.byType[key].amount > 0 ||
+        summary.totalPending.byType[key].count > 0 ||
+        summary.totalFailed.byType[key].amount > 0 ||
+        summary.totalFailed.byType[key].count > 0;
+      if (!hasType) continue;
+      const label = key.charAt(0).toUpperCase() + key.slice(1);
+      typeBlocks.push(
+        `${label}:\n` +
+          `  Received: ${formatCurrency(summary.totalReceived.byType[key].amount)} (${summary.totalReceived.byType[key].count})\n` +
+          `  Pending: ${formatCurrency(summary.totalPending.byType[key].amount)} (${summary.totalPending.byType[key].count})\n` +
+          `  Failed: ${formatCurrency(summary.totalFailed.byType[key].amount)} (${summary.totalFailed.byType[key].count})\n`,
+      );
+    }
+    if (typeBlocks.length) {
+      text += `BY DONATION TYPE\n`;
+      text += `----------------\n`;
+      text += `${typeBlocks.join("\n")}\n`;
+    }
+
+    const projectsWithData = byProject.filter(
+      (p) =>
+        p.received.amount > 0 ||
+        p.pending.amount > 0 ||
+        p.failed.amount > 0 ||
+        p.received.count > 0 ||
+        p.pending.count > 0 ||
+        p.failed.count > 0,
+    );
+    if (projectsWithData.length) {
+      text += `BY PROJECT\n`;
+      text += `----------\n`;
+      projectsWithData.forEach((project) => {
+        text += `${project.projectName}:\n`;
+        text += `  Received: ${formatCurrency(project.received.amount)} (${project.received.count})\n`;
+        text += `  Pending: ${formatCurrency(project.pending.amount)} (${project.pending.count})\n`;
+        text += `  Failed: ${formatCurrency(project.failed.amount)} (${project.failed.count})\n`;
+        text += `  Total: ${formatCurrency(project.received.amount + project.pending.amount + project.failed.amount)}\n\n`;
+      });
+    }
 
     text += `\n${"=".repeat(50)}\n`;
     text += `This is an automated report generated by MTJ Foundation ERP System.\n`;

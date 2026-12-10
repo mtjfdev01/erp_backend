@@ -64,6 +64,7 @@ export class RecurringDonationsController {
         message: "Recurring donations fetched successfully",
         data: result.data,
         pagination: result.pagination,
+        totalDonationAmount: result.totalDonationAmount ?? 0,
       });
     } catch (error: any) {
       const status =
