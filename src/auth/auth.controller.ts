@@ -9,12 +9,16 @@ import {
   Get,
   UseGuards,
   Req,
+  Inject,
+  forwardRef,
+  ForbiddenException,
 } from "@nestjs/common";
 import { Response, Request } from "express";
 import { AuthService } from "./auth.service";
 import { JwtGuard } from "./jwt.guard";
 import { UsersService } from "../users/users.service";
 import { ResetPasswordDto } from "../users/dto/reset-password.dto";
+import { SoftwareAppsService } from "../software_apps/software-apps.service";
 
 interface LoginDto {
   email: string;
@@ -26,6 +30,8 @@ export class AuthController {
   constructor(
     private authService: AuthService,
     private usersService: UsersService,
+    @Inject(forwardRef(() => SoftwareAppsService))
+    private softwareAppsService: SoftwareAppsService,
   ) {}
 
   @Post("login")
@@ -99,11 +105,13 @@ export class AuthController {
   /**
    * Cross-PWA shell swap: accept an existing JWT from ChatTask/DMS,
    * set httpOnly cookie for this API origin, return session payload.
+   * Optional app_key enforces central software assignment (pilot SSO).
+   * Omit app_key to preserve legacy ChatTask↔DMS handoff during rollout.
    */
   @Post("shell-handoff")
   @HttpCode(HttpStatus.OK)
   async shellHandoff(
-    @Body() body: { token?: string },
+    @Body() body: { token?: string; app_key?: string },
     @Res({ passthrough: true }) response: Response,
   ) {
     const token = String(body?.token || "").trim();
@@ -112,6 +120,18 @@ export class AuthController {
     }
 
     const user = await this.authService.validateToken(token);
+
+    const appKey = String(body?.app_key || "").trim();
+    if (appKey) {
+      try {
+        await this.softwareAppsService.assertLaunchAccess(user.id, appKey);
+      } catch (err: any) {
+        throw new ForbiddenException(
+          err?.message || "Software assignment required for handoff",
+        );
+      }
+    }
+
     const result = await this.authService.login(user);
 
     const jwtCookieOptions = {
