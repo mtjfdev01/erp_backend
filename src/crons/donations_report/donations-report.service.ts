@@ -17,8 +17,17 @@ type ByDonationType = {
   general: CountAmount;
 };
 
+export interface OnlineGatewayBreakdown {
+  payfast: CountAmount;
+  alfalah: CountAmount;
+  other: CountAmount;
+}
+
 export interface ChannelBreakdown {
-  online: CountAmount & { byType: ByDonationType };
+  online: CountAmount & {
+    byType: ByDonationType;
+    gateways: OnlineGatewayBreakdown;
+  };
   offline: CountAmount & { byType: ByDonationType };
   recurring: CountAmount & { byType: ByDonationType };
   inKind: CountAmount & { byType: ByDonationType };
@@ -113,8 +122,42 @@ export class DonationsReportService {
     };
   }
 
+  private emptyCountAmount(): CountAmount {
+    return { count: 0, amount: 0 };
+  }
+
   private emptyChannelBucket(): CountAmount & { byType: ByDonationType } {
     return { count: 0, amount: 0, byType: this.emptyByType() };
+  }
+
+  private emptyOnlineChannelBucket(): ChannelBreakdown["online"] {
+    return {
+      count: 0,
+      amount: 0,
+      byType: this.emptyByType(),
+      gateways: {
+        payfast: this.emptyCountAmount(),
+        alfalah: this.emptyCountAmount(),
+        other: this.emptyCountAmount(),
+      },
+    };
+  }
+
+  private bumpCountAmount(bucket: CountAmount, amount: number) {
+    bucket.count++;
+    bucket.amount += amount;
+  }
+
+  /** payfast | alfalah | other (stripe / meezan / jazzcash / blinq / generic online). */
+  private getOnlineGateway(
+    donation: Donation,
+  ): keyof OnlineGatewayBreakdown {
+    const method = String(donation.donation_method || "")
+      .trim()
+      .toLowerCase();
+    if (method === "payfast") return "payfast";
+    if (method === "alfalah") return "alfalah";
+    return "other";
   }
 
   private formatTimeLabel(date: Date): string {
@@ -142,7 +185,7 @@ export class DonationsReportService {
     );
   }
 
-  /** Website / Stripe / online gateways → online; everything else → offline. */
+  /** Website / Stripe / Payfast / Alfalah / other online gateways → online. */
   private isOnlineDonation(donation: Donation): boolean {
     if (this.isInKindDonation(donation)) return false;
     const source = String(donation.donation_source || "")
@@ -155,7 +198,12 @@ export class DonationsReportService {
       source === "website" ||
       method === "online" ||
       method === "stripe" ||
-      method === "stripe_embed"
+      method === "stripe_embed" ||
+      method === "payfast" ||
+      method === "alfalah" ||
+      method === "meezan" ||
+      method === "blinq" ||
+      method === "jazzcash"
     );
   }
 
@@ -463,7 +511,7 @@ export class DonationsReportService {
       };
 
       const byChannel: ChannelBreakdown = {
-        online: this.emptyChannelBucket(),
+        online: this.emptyOnlineChannelBucket(),
         offline: this.emptyChannelBucket(),
         recurring: this.emptyChannelBucket(),
         inKind: this.emptyChannelBucket(),
@@ -515,6 +563,12 @@ export class DonationsReportService {
         if (status === "completed") {
           this.bumpSummaryReceived(summary, amount, donationType);
           this.bumpChannel(byChannel[channelKey], amount, donationType);
+          if (channelKey === "online") {
+            this.bumpCountAmount(
+              byChannel.online.gateways[this.getOnlineGateway(donation)],
+              amount,
+            );
+          }
 
           project.received.count++;
           project.received.amount += amount;
@@ -624,7 +678,7 @@ export class DonationsReportService {
       };
 
       this.logger.log(
-        `Report generated successfully: ${summary.totalReceived.count} received, ${summary.totalPending.count} pending, ${summary.totalFailed.count} failed | online=${byChannel.online.amount} offline=${byChannel.offline.amount} recurring=${byChannel.recurring.amount} inKind=${byChannel.inKind.amount} boxCompleted=${donationBox.completed.amount} boxPending=${donationBox.pending.amount}`,
+        `Report generated successfully: ${summary.totalReceived.count} received, ${summary.totalPending.count} pending, ${summary.totalFailed.count} failed | online=${byChannel.online.amount} (payfast=${byChannel.online.gateways.payfast.amount} alfalah=${byChannel.online.gateways.alfalah.amount} other=${byChannel.online.gateways.other.amount}) offline=${byChannel.offline.amount} recurring=${byChannel.recurring.amount} inKind=${byChannel.inKind.amount} boxCompleted=${donationBox.completed.amount} boxPending=${donationBox.pending.amount}`,
       );
 
       return reportData;
@@ -880,6 +934,28 @@ export class DonationsReportService {
         }),
       );
     }
+    if (this.hasAmount(byChannel.online.gateways.payfast)) {
+      channelCards.push(
+        this.renderMetricCard({
+          title: "💳 Payfast",
+          amount: byChannel.online.gateways.payfast.amount,
+          countLabel: `${byChannel.online.gateways.payfast.count} completed (online)`,
+          borderColor: "#0d6efd",
+          amountColor: "#0d6efd",
+        }),
+      );
+    }
+    if (this.hasAmount(byChannel.online.gateways.alfalah)) {
+      channelCards.push(
+        this.renderMetricCard({
+          title: "🏦 Alfalah",
+          amount: byChannel.online.gateways.alfalah.amount,
+          countLabel: `${byChannel.online.gateways.alfalah.count} completed (online)`,
+          borderColor: "#198754",
+          amountColor: "#198754",
+        }),
+      );
+    }
     if (this.hasAmount(byChannel.offline)) {
       channelCards.push(
         this.renderMetricCard({
@@ -1131,6 +1207,16 @@ export class DonationsReportService {
     if (this.hasAmount(byChannel.online)) {
       channelLines.push(
         `Online: ${formatCurrency(byChannel.online.amount)} (${byChannel.online.count} completed)`,
+      );
+    }
+    if (this.hasAmount(byChannel.online.gateways.payfast)) {
+      channelLines.push(
+        `Payfast: ${formatCurrency(byChannel.online.gateways.payfast.amount)} (${byChannel.online.gateways.payfast.count} completed)`,
+      );
+    }
+    if (this.hasAmount(byChannel.online.gateways.alfalah)) {
+      channelLines.push(
+        `Alfalah: ${formatCurrency(byChannel.online.gateways.alfalah.amount)} (${byChannel.online.gateways.alfalah.count} completed)`,
       );
     }
     if (this.hasAmount(byChannel.offline)) {
