@@ -6356,6 +6356,10 @@ export class TasksService implements OnModuleInit {
   }
 
   async overdueEscalation(): Promise<number> {
+    if (!isNotificationFeatureEnabled("NOTIFY_TASK_OVERDUE_EMAIL")) {
+      return 0;
+    }
+
     try {
       const tasks = await this.taskRepo
         .createQueryBuilder("task")
@@ -6795,6 +6799,10 @@ export class TasksService implements OnModuleInit {
   }
 
   async processDueReminders(): Promise<number> {
+    if (!isNotificationFeatureEnabled("NOTIFY_TASK_DUE_REMINDER_EMAIL")) {
+      return 0;
+    }
+
     const today = formatDateOnlyPkt(new Date());
     const hour = getPktHour(new Date());
 

@@ -4,6 +4,7 @@ import { ConfigService } from "@nestjs/config";
 import { generateTaskOverdueTemplate } from "./taskOverdueEmailTemplate";
 import { generateComplaintOverdueTemplate } from "./complaintOverdueEmailTemplate";
 import { generateTaskApprovalTemplate } from "./taskApprovalTemplate";
+import { isNotificationFeatureEnabled } from "../notifications/notification-feature-flags";
 
 @Injectable()
 export class EmailService implements OnModuleInit {
@@ -1480,6 +1481,10 @@ export class EmailService implements OnModuleInit {
     master?: any,
     creator?: any,
   ): Promise<boolean> {
+    if (!isNotificationFeatureEnabled("NOTIFY_TASK_ASSIGNMENT_EMAIL")) {
+      return false;
+    }
+
     try {
       const fromEmail = this.configService.get<string>(
         "RESEND_FROM_EMAIL",
@@ -1562,6 +1567,10 @@ export class EmailService implements OnModuleInit {
     task: any,
     submitter?: any,
   ): Promise<boolean> {
+    if (!isNotificationFeatureEnabled("NOTIFY_TASK_APPROVAL_REQUEST_EMAIL")) {
+      return false;
+    }
+
     try {
       const fromEmail = this.configService.get<string>(
         "RESEND_FROM_EMAIL",
@@ -1616,6 +1625,10 @@ export class EmailService implements OnModuleInit {
     commentContent: string,
     mentionedByName: string,
   ): Promise<boolean> {
+    if (!isNotificationFeatureEnabled("NOTIFY_TASK_COMMENT_MENTION_EMAIL")) {
+      return false;
+    }
+
     try {
       if (!user?.email) return false;
 
@@ -1699,6 +1712,10 @@ export class EmailService implements OnModuleInit {
     offsetDays: number,
     dueDateLabel: string,
   ): Promise<boolean> {
+    if (!isNotificationFeatureEnabled("NOTIFY_TASK_DUE_REMINDER_EMAIL")) {
+      return false;
+    }
+
     try {
       if (!user?.email) return false;
 
@@ -1773,6 +1790,10 @@ export class EmailService implements OnModuleInit {
     task: any,
     escalationLevel: number,
   ): Promise<boolean> {
+    if (!isNotificationFeatureEnabled("NOTIFY_TASK_OVERDUE_EMAIL")) {
+      return false;
+    }
+
     try {
       const fromEmail = this.configService.get<string>(
         "RESEND_FROM_EMAIL",
