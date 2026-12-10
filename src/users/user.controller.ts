@@ -234,14 +234,43 @@ export class UsersController {
 
   @Get(":id/reveal-password")
   @RequiredPermissions(["super_admin", "read_only_super_admin", "users.update"])
-  async revealPassword(@Param("id") id: string) {
+  async revealPassword(
+    @Param("id") id: string,
+    @CurrentUser() currentUser: User,
+  ) {
     const data = await this.usersService.revealUserPassword(
       this.parseUserIdOrThrow(id),
+      currentUser?.id ?? null,
     );
     return {
       success: true,
       message: "Password revealed",
       data,
+    };
+  }
+
+  @Get(":id/audit-history")
+  @RequiredPermissions([
+    "users.view",
+    "users.update",
+    "read_only_user_manager",
+    "read_only_super_admin",
+    "super_admin",
+  ])
+  async auditHistory(
+    @Param("id") id: string,
+    @Query("page") page: string = "1",
+    @Query("pageSize") pageSize: string = "50",
+  ) {
+    const result = await this.usersService.getAuditHistory(
+      this.parseUserIdOrThrow(id),
+      parseInt(page, 10) || 1,
+      parseInt(pageSize, 10) || 50,
+    );
+    return {
+      success: true,
+      message: "User update history retrieved",
+      ...result,
     };
   }
 

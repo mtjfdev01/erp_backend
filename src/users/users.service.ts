@@ -32,6 +32,15 @@ import {
 import { EmailService } from "../email/email.service";
 import { DataScopeService } from "../permissions/data-scope/data-scope.service";
 import { PermissionRolesService } from "../permissions/permission-roles.service";
+import { UserAuditService } from "./audit/user-audit.service";
+import {
+  USER_AUDIT_ACTIONS,
+  USER_AUDIT_SOURCES,
+} from "./audit/user-audit.constants";
+import {
+  buildUserFieldChanges,
+  snapshotUserForAudit,
+} from "./audit/user-audit.util";
 
 interface PaginationOptions {
   page: number;
@@ -59,6 +68,7 @@ export class UsersService implements OnModuleInit {
     private readonly emailService: EmailService,
     private readonly dataScopeService: DataScopeService,
     private readonly permissionRolesService: PermissionRolesService,
+    private readonly userAuditService: UserAuditService,
   ) {}
 
   async onModuleInit() {
@@ -427,10 +437,22 @@ export class UsersService implements OnModuleInit {
     });
     await this.permissionsRepository.save(permsRow);
 
-    return this.userRepository.findOne({
+    const created = await this.userRepository.findOne({
       where: { id: saved.id },
       relations: ["permissions", "managers", "manager"],
     });
+
+    const afterSnap = snapshotUserForAudit(created as any, acl);
+    const createChanges = buildUserFieldChanges({}, afterSnap);
+    void this.userAuditService.log({
+      userId: saved.id,
+      action: USER_AUDIT_ACTIONS.CREATED,
+      source: USER_AUDIT_SOURCES.STAFF_UI,
+      changes: createChanges,
+      performedByUserId: currentUser?.id ?? null,
+    });
+
+    return created;
   }
 
   async findAll(options: PaginationOptions) {
@@ -631,8 +653,17 @@ export class UsersService implements OnModuleInit {
       // Extract user data and permissions
       const { permissions, manager_ids, manager_id, ...userData } = updateDto;
 
-      // Update user data
-      const user = await this.findOne(id);
+      // Load managers for accurate before-snapshot (findOne alone omits M2M)
+      const user = await this.userRepository.findOne({
+        where: { id },
+        relations: ["permissions", "managers", "manager"],
+      });
+      if (!user) {
+        throw new NotFoundException("User not found");
+      }
+      const beforePerms = user.permissions?.permissions ?? null;
+      const beforeSnap = snapshotUserForAudit(user as any, beforePerms);
+
       Object.assign(user, userData);
 
       const managersTouched =
@@ -680,10 +711,40 @@ export class UsersService implements OnModuleInit {
       }
 
       // Return updated user with permissions
-      return await this.userRepository.findOne({
+      const updated = await this.userRepository.findOne({
         where: { id },
         relations: ["permissions", "managers", "manager"],
       });
+
+      const afterSnap = snapshotUserForAudit(
+        updated as any,
+        updated?.permissions?.permissions ?? permissions ?? beforePerms,
+      );
+      const changes = buildUserFieldChanges(beforeSnap, afterSnap);
+      if (changes.length > 0) {
+        const hasPermChange = changes.some((c) => c.field === "permissions");
+        const otherChanges = changes.filter((c) => c.field !== "permissions");
+        if (otherChanges.length > 0) {
+          void this.userAuditService.log({
+            userId: id,
+            action: USER_AUDIT_ACTIONS.UPDATED,
+            source: USER_AUDIT_SOURCES.STAFF_UI,
+            changes: otherChanges,
+            performedByUserId: currentUser?.id ?? null,
+          });
+        }
+        if (hasPermChange) {
+          void this.userAuditService.log({
+            userId: id,
+            action: USER_AUDIT_ACTIONS.PERMISSIONS_UPDATED,
+            source: USER_AUDIT_SOURCES.STAFF_UI,
+            changes: changes.filter((c) => c.field === "permissions"),
+            performedByUserId: currentUser?.id ?? null,
+          });
+        }
+      }
+
+      return updated;
     } catch (error) {
       throw error;
     }
@@ -707,6 +768,24 @@ export class UsersService implements OnModuleInit {
     await this.userRepository.update(id, {
       is_archived: true,
       isActive: false,
+    });
+    void this.userAuditService.log({
+      userId: id,
+      action: USER_AUDIT_ACTIONS.ARCHIVED,
+      source: USER_AUDIT_SOURCES.STAFF_UI,
+      changes: [
+        {
+          field: "is_archived",
+          old_value: false,
+          new_value: true,
+        },
+        {
+          field: "isActive",
+          old_value: user.isActive ?? true,
+          new_value: false,
+        },
+      ],
+      performedByUserId: currentUser?.id ?? null,
     });
     return { message: "User archived successfully (record kept)" };
   }
@@ -743,6 +822,21 @@ export class UsersService implements OnModuleInit {
       const passwordFields = await this.buildPasswordFields(newPassword);
       Object.assign(user, passwordFields);
       await this.userRepository.save(user);
+
+      void this.userAuditService.log({
+        userId: userId,
+        action: USER_AUDIT_ACTIONS.PASSWORD_CHANGED,
+        source: USER_AUDIT_SOURCES.STAFF_UI,
+        changes: [
+          {
+            field: "password",
+            old_value: "[redacted]",
+            new_value: "[redacted]",
+          },
+        ],
+        performedByUserId: userId,
+        metadata: { by: "self" },
+      });
 
       return { message: "Password changed successfully" };
     } catch (error) {
@@ -787,6 +881,21 @@ export class UsersService implements OnModuleInit {
       Object.assign(targetUser, passwordFields);
       await this.userRepository.save(targetUser);
 
+      void this.userAuditService.log({
+        userId: targetUserId,
+        action: USER_AUDIT_ACTIONS.PASSWORD_CHANGED,
+        source: USER_AUDIT_SOURCES.STAFF_UI,
+        changes: [
+          {
+            field: "password",
+            old_value: "[redacted]",
+            new_value: "[redacted]",
+          },
+        ],
+        performedByUserId: adminUser?.id ?? null,
+        metadata: { by: "admin" },
+      });
+
       return { message: "Password changed successfully" };
     } catch (error) {
       if (
@@ -799,7 +908,10 @@ export class UsersService implements OnModuleInit {
     }
   }
 
-  async revealUserPassword(userId: number): Promise<{ password: string }> {
+  async revealUserPassword(
+    userId: number,
+    performedByUserId?: number | null,
+  ): Promise<{ password: string }> {
     const user = await this.userRepository.findOne({
       where: { id: userId, is_archived: false },
     });
@@ -822,7 +934,25 @@ export class UsersService implements OnModuleInit {
       password_reveal_count: (user.password_reveal_count || 0) + 1,
     });
 
+    void this.userAuditService.log({
+      userId,
+      action: USER_AUDIT_ACTIONS.PASSWORD_REVEALED,
+      source: USER_AUDIT_SOURCES.STAFF_UI,
+      changes: [],
+      performedByUserId: performedByUserId ?? null,
+      metadata: { note: "Password value not stored in audit" },
+    });
+
     return { password };
+  }
+
+  async getAuditHistory(
+    userId: number,
+    page = 1,
+    pageSize = 50,
+  ) {
+    await this.findOne(userId);
+    return this.userAuditService.listForUser(userId, { page, pageSize });
   }
 
   private async buildPasswordFields(plainPassword: string): Promise<{

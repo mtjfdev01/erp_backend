@@ -18,6 +18,8 @@ import { DonationBoxDonation } from "../dms/donation_box/donation_box_donation/e
 import { OperationalQuery } from "../dms/operational_queries/entities/operational-query.entity";
 import { WorkLog } from "../timesheets/entities/work-log.entity";
 import { EmailModule } from "../email/email.module";
+import { UserAuditLog } from "./audit/entities/user-audit-log.entity";
+import { UserAuditService } from "./audit/user-audit.service";
 
 @Module({
   imports: [
@@ -33,6 +35,7 @@ import { EmailModule } from "../email/email.module";
       DonationBoxDonation,
       OperationalQuery,
       WorkLog,
+      UserAuditLog,
     ]),
     JwtModule.register({
       secret: process.env.JWT_SECRET || "your-secret-key",
@@ -43,7 +46,7 @@ import { EmailModule } from "../email/email.module";
     EmailModule,
   ],
   controllers: [UsersController],
-  providers: [UsersService, UserPerformanceService],
-  exports: [UsersService],
+  providers: [UsersService, UserPerformanceService, UserAuditService],
+  exports: [UsersService, UserAuditService],
 })
 export class UsersModule {}

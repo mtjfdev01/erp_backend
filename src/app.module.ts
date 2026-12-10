@@ -9,6 +9,7 @@ import { ProgramModule } from "./program/program.module";
 import { AccountsAndFinanceModule } from "./accounts-and-finance/accounts-and-finance.module";
 import { AuthModule } from "./auth/auth.module";
 import { UsersModule } from "./users/users.module";
+import { SoftwareAppsModule } from "./software_apps/software-apps.module";
 import { AdminModule } from "./admin/admin.module";
 import { PermissionsModule } from "./permissions/permissions.module";
 import { EventEmitterModule } from "@nestjs/event-emitter";
@@ -80,6 +81,7 @@ import { TasksChatColumnsBootstrap } from "./database/tasks-chat-columns.bootstr
     AccountsAndFinanceModule,
     AuthModule,
     UsersModule,
+    SoftwareAppsModule,
     AdminModule,
     PermissionsModule,
     EventEmitterModule.forRoot(),
