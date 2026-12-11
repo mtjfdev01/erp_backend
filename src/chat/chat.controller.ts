@@ -109,6 +109,53 @@ export class ChatController {
     }
   }
 
+  // ADDED: Group member management endpoints (add & remove members)
+  @Post('conversations/:id/members')
+  async addGroupMembers(
+    @Param('id') id: string,
+    @Body() body: { userIds?: string[] },
+    @Req() req: any,
+    @Res() res: Response
+  ) {
+    try {
+      const userId = req?.user?.id ? String(req.user.id) : '';
+      const result = await this.chatService.addGroupMembers(id, body?.userIds || [], userId);
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        data: result,
+      });
+    } catch (err: any) {
+      const status = err?.status || HttpStatus.BAD_REQUEST;
+      return res.status(status).json({
+        success: false,
+        message: err?.message || 'Failed to add group members',
+      });
+    }
+  }
+
+  @Delete('conversations/:id/members/:memberId')
+  async removeGroupMember(
+    @Param('id') id: string,
+    @Param('memberId') memberId: string,
+    @Req() req: any,
+    @Res() res: Response
+  ) {
+    try {
+      const userId = req?.user?.id ? String(req.user.id) : '';
+      const result = await this.chatService.removeGroupMember(id, memberId, userId);
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        data: result,
+      });
+    } catch (err: any) {
+      const status = err?.status || HttpStatus.BAD_REQUEST;
+      return res.status(status).json({
+        success: false,
+        message: err?.message || 'Failed to remove group member',
+      });
+    }
+  }
+
   @Post('conversations')
   async saveConversation(
     @Body() dto: CreateConversationDto,
@@ -266,6 +313,54 @@ export class ChatController {
       return res.status(HttpStatus.BAD_REQUEST).json({
         success: false,
         message: err?.message || 'Failed to mark message read',
+      });
+    }
+  }
+
+  // ADDED: Edit message endpoint (REST fallback)
+  @Patch('messages/:id')
+  async editMessage(
+    @Param('id') id: string,
+    @Body() body: { text?: string; userId?: string },
+    @Req() req: any,
+    @Res() res: Response
+  ) {
+    try {
+      const userId = req?.user?.id ? String(req.user.id) : (body?.userId ? String(body.userId) : '');
+      const result = await this.chatService.editMessage(id, body?.text || '', userId);
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        data: result,
+      });
+    } catch (err: any) {
+      const status = err?.status || HttpStatus.BAD_REQUEST;
+      return res.status(status).json({
+        success: false,
+        message: err?.message || 'Failed to edit message',
+      });
+    }
+  }
+
+  // ADDED: Profile picture upload/update endpoints
+  @Post('profile/avatar')
+  @Patch('profile/avatar')
+  async updateProfileAvatar(
+    @Body() body: { avatarUrl?: string | null; userId?: string },
+    @Req() req: any,
+    @Res() res: Response
+  ) {
+    try {
+      const userId = req?.user?.id ? String(req.user.id) : (body?.userId ? String(body.userId) : '');
+      const result = await this.chatService.updateUserAvatar(userId, body?.avatarUrl ?? null);
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        data: result,
+      });
+    } catch (err: any) {
+      const status = err?.status || HttpStatus.BAD_REQUEST;
+      return res.status(status).json({
+        success: false,
+        message: err?.message || 'Failed to update profile picture',
       });
     }
   }

@@ -75,14 +75,15 @@ async function bootstrap() {
     ) {
       return bodyParser.raw({ type: "application/json" })(req, res, next);
     }
-    return bodyParser.json({ limit: "10mb" })(req, res, next);
+    // UPDATED: Increase JSON/urlencoded payload limits to 25MB for PDF & audio attachments
+    return bodyParser.json({ limit: "25mb" })(req, res, next);
   });
   app.use((req, res, next) => {
     const contentType = String(req.headers["content-type"] || "").toLowerCase();
     if (contentType.includes("multipart/form-data")) {
       return next();
     }
-    return bodyParser.urlencoded({ limit: "10mb", extended: true })(
+    return bodyParser.urlencoded({ limit: "25mb", extended: true })(
       req,
       res,
       next,
