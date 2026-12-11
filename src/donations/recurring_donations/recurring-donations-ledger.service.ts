@@ -642,10 +642,22 @@ export class RecurringDonationsLedgerService {
 
     const total = await qb.clone().getCount();
 
-    // Get SUM(amount) with exact same filters and access scope
-    const sumResult = await qb
-      .clone()
-      .select("SUM(COALESCE(rd.amount, 0))", "totalDonationAmount")
+    // Total = sum of paid installment amounts for subscriptions in this filtered list
+    // (all completed/paid/success child rows — not subscription face amounts).
+    const subIdsQb = qb.clone().select("rd.id");
+    const sumResult = await this.recurringDonationRepo
+      .createQueryBuilder("inst_paid")
+      .select("COALESCE(SUM(inst_paid.amount), 0)", "totalDonationAmount")
+      .where("inst_paid.record_type = :paidInstallmentType", {
+        paidInstallmentType: "installment",
+      })
+      .andWhere("inst_paid.is_archived = false")
+      .andWhere(
+        "LOWER(COALESCE(inst_paid.status, '')) IN (:...paidInstallmentStatuses)",
+        { paidInstallmentStatuses: ["completed", "paid", "success"] },
+      )
+      .andWhere(`inst_paid.parent_id IN (${subIdsQb.getQuery()})`)
+      .setParameters(subIdsQb.getParameters())
       .getRawOne();
     const totalDonationAmount = Number(sumResult?.totalDonationAmount) || 0;
 
