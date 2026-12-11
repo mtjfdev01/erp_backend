@@ -23,6 +23,8 @@ import { ChatService } from './chat.service';
     methods: ['GET', 'POST'],
   },
   namespace: '/ws_chat',
+  // UPDATED: Increase Socket.IO buffer limit to 25MB so PDFs & audio voice notes never get dropped
+  maxHttpBufferSize: 25 * 1024 * 1024,
 })
 export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit {
   @WebSocketServer()
@@ -257,6 +259,54 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
   }
 
+  // ADDED: Socket.IO handler for sending messages without REST API calls
+  @SubscribeMessage('send_message')
+  async handleSendMessage(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: any
+  ) {
+    try {
+      const uid = data?.senderId ? String(data.senderId) : (client.data?.userId ? String(client.data.userId) : undefined);
+      const saved = await this.chatService.saveMessage(data, uid ? { id: uid } : undefined);
+      return { success: true, data: saved };
+    } catch (e: any) {
+      this.logger.warn(`send_message socket error: ${e?.message}`);
+      return { success: false, message: e?.message || 'Failed to send message' };
+    }
+  }
+
+  // ADDED: Socket.IO handler for deleting messages with real-time broadcast
+  @SubscribeMessage('delete_message')
+  async handleDeleteMessage(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { messageId: string; mode: 'for_me' | 'for_everyone'; userId?: string }
+  ) {
+    try {
+      const uid = client.data?.userId ? String(client.data.userId) : (data?.userId ? String(data.userId) : '');
+      const result = await this.chatService.deleteMessage(data?.messageId, data?.mode || 'for_me', uid);
+      return { success: true, data: result };
+    } catch (e: any) {
+      this.logger.warn(`delete_message socket error: ${e?.message}`);
+      return { success: false, message: e?.message || 'Failed to delete message' };
+    }
+  }
+
+  // ADDED: Socket.IO handler for editing messages in real time
+  @SubscribeMessage('edit_message')
+  async handleEditMessage(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { messageId: string; text: string; userId?: string }
+  ) {
+    try {
+      const uid = client.data?.userId ? String(client.data.userId) : (data?.userId ? String(data.userId) : '');
+      const updated = await this.chatService.editMessage(data?.messageId, data?.text, uid);
+      return { success: true, data: updated };
+    } catch (e: any) {
+      this.logger.warn(`edit_message socket error: ${e?.message}`);
+      return { success: false, message: e?.message || 'Failed to edit message' };
+    }
+  }
+
   @SubscribeMessage('mark_read')
   async handleMarkRead(
     @ConnectedSocket() client: Socket,
@@ -386,6 +436,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       messageId?: string;
       messageIds?: string[];
       status: string;
+      overallStatus?: string; // ADDED: Group overall status ('delivered' | 'read')
+      allRead?: boolean; // ADDED: True when all group participants have read
       userId: string;
       timestamp: string;
     },
@@ -404,6 +456,29 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
   }
 
+  // ADDED: Broadcast group member additions/removals in real time to all participants (including removed users)
+  broadcastGroupMembersUpdated(
+    conversation: any,
+    addedUserIds: string[],
+    removedUserIds: string[],
+    targetParticipantIds?: string[],
+  ) {
+    if (!this.server || !conversation?.id) return;
+    const payload = {
+      conversation,
+      conversationId: conversation.id,
+      addedUserIds,
+      removedUserIds,
+    };
+    let broadcaster = this.server.to(conversation.id);
+    if (targetParticipantIds && targetParticipantIds.length > 0) {
+      for (const pid of targetParticipantIds) {
+        broadcaster = broadcaster.to(`user_${pid}`);
+      }
+    }
+    broadcaster.emit('group_members_updated', payload);
+  }
+
   broadcastConversationDeleted(conversationId: string, participantIds?: string[]) {
     if (!this.server) return;
     let broadcaster = this.server.to(conversationId);
@@ -414,6 +489,31 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
     broadcaster.emit('conversation_deleted', { conversationId });
     this.server.emit('conversation_deleted', { conversationId });
+  }
+
+  // ADDED: Broadcast edited message in real time to all conversation participants
+  broadcastMessageEdited(
+    conversationId: string,
+    message: any,
+    participantIds?: string[],
+  ) {
+    if (!this.server || !message?.id) return;
+    let broadcaster = this.server.to(conversationId);
+    if (participantIds && participantIds.length > 0) {
+      for (const pid of participantIds) {
+        broadcaster = broadcaster.to(`user_${pid}`);
+      }
+    }
+    broadcaster.emit('message_edited', message);
+  }
+
+  // ADDED: Broadcast profile picture updates to all connected clients
+  broadcastUserAvatarUpdated(userId: string, avatarUrl: string | null) {
+    if (!this.server || !userId) return;
+    this.server.emit('user_avatar_updated', {
+      userId: String(userId),
+      avatarUrl: avatarUrl || null,
+    });
   }
 
   broadcastMessageDeleted(

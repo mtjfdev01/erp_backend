@@ -36,7 +36,11 @@ export class ChatService implements OnModuleInit {
   async getChatUsers(): Promise<any[]> {
     try {
       const rawUsers = await this.messageRepo.manager.query(
-        'SELECT id, name, email, role, status, department_id, avatar_url FROM users ORDER BY id ASC'
+        `SELECT u.id, u.name, u.email, u.role, u.status, u.department_id,
+                COALESCE(p.avatar_url, u.avatar_url) AS avatar_url
+         FROM users u
+         LEFT JOIN chat_user_profiles p ON p.user_id = u.id::text
+         ORDER BY u.id ASC`
       );
       return (rawUsers || []).map((u: any) => {
         const displayName = u.name && u.name.trim() ? u.name.trim() : (u.email ? u.email.split('@')[0] : 'User');
@@ -114,7 +118,16 @@ export class ChatService implements OnModuleInit {
           ADD COLUMN IF NOT EXISTS deleted_for jsonb NOT NULL DEFAULT '[]'::jsonb,
           ADD COLUMN IF NOT EXISTS deleted_for_everyone boolean NOT NULL DEFAULT false,
           ADD COLUMN IF NOT EXISTS deleted_at timestamptz NULL,
-          ADD COLUMN IF NOT EXISTS deleted_by varchar(60) NULL;
+          ADD COLUMN IF NOT EXISTS deleted_by varchar(60) NULL,
+          ADD COLUMN IF NOT EXISTS edited_at timestamptz NULL;
+      `);
+      // ADDED: Store chat profile pictures in dedicated table because "users" can be a view/foreign table
+      await this.messageRepo.manager.query(`
+        CREATE TABLE IF NOT EXISTS chat_user_profiles (
+          user_id varchar(60) PRIMARY KEY,
+          avatar_url text NULL,
+          updated_at timestamptz NOT NULL DEFAULT NOW()
+        );
       `);
     } catch (err: any) {
       this.logger.error(`Could not ensure message archive columns: ${err?.message}`, err?.stack);
@@ -297,9 +310,11 @@ export class ChatService implements OnModuleInit {
     if (!userId) {
       result = list
         .filter((c) => {
-          const isChannelOrAnnouncement = c.type === 'channel' || c.type === 'announcement';
+          // UPDATED: Persist newly created groups even before any message is sent
+          const isChannelGroupOrAnnouncement =
+            c.type === 'channel' || c.type === 'announcement' || c.type === 'group';
           const hasMessages = Boolean(c.last_message && (c.last_message.text || c.last_message.type));
-          return isChannelOrAnnouncement || hasMessages || Boolean(c.linked_task_id);
+          return isChannelGroupOrAnnouncement || hasMessages || Boolean(c.linked_task_id);
         })
         .map((c) => this.mapConversation(c));
     } else {
@@ -316,12 +331,12 @@ export class ChatService implements OnModuleInit {
             hasMessages
           );
         }
-        // 2. Group / Task chats: user must be in participant_ids or admin_ids AND (has messages or linked task)
+        // 2. Group / Task chats: user must be in participant_ids or admin_ids
+        // UPDATED: Newly created groups remain visible even if no message has been sent yet
         if (c.type === 'group') {
           const inParticipants = Array.isArray(c.participant_ids) && c.participant_ids.map(String).includes(uid);
           const inAdmins = Array.isArray(c.admin_ids) && c.admin_ids.map(String).includes(uid);
-          const isLinkedTask = Boolean(c.linked_task_id);
-          return (inParticipants || inAdmins) && (hasMessages || isLinkedTask);
+          return inParticipants || inAdmins;
         }
         // 3. Departmental channels / announcements:
         if (c.type === 'channel' || c.type === 'announcement') {
@@ -404,16 +419,119 @@ export class ChatService implements OnModuleInit {
     const mapped = this.mapConversation(saved);
     this.invalidateCache();
 
-    // Only broadcast over Socket.IO if the conversation has a message or is a channel/announcement.
-    // Selecting a user or creating an empty conversation must NEVER broadcast or show in the recipient's Chat List.
+    // UPDATED: Broadcast newly created or updated groups, channels, announcements, or conversations with messages
     const shouldBroadcast =
       Boolean(saved.last_message && (saved.last_message.text || saved.last_message.type)) ||
+      saved.type === 'group' ||
       saved.type === 'channel' ||
       saved.type === 'announcement';
 
     if (shouldBroadcast) {
       this.chatGateway.broadcastConversationUpdate(mapped);
     }
+    return mapped;
+  }
+
+  // ADDED: Group member management (add members with admin/creator permission check & real-time broadcast)
+  async addGroupMembers(
+    conversationId: string,
+    userIdsToAdd: string[],
+    actingUserId: string,
+  ): Promise<any> {
+    if (!actingUserId || actingUserId === '-1') {
+      throw new ForbiddenException('Authentication is required');
+    }
+    const conv = await this.conversationRepo.findOne({ where: { id: conversationId } });
+    if (!conv) {
+      throw new NotFoundException('Group conversation not found');
+    }
+    if (conv.type !== 'group') {
+      throw new BadRequestException('Members can only be added to group conversations');
+    }
+
+    const actorId = String(actingUserId);
+    const adminIds = (conv.admin_ids || []).map(String);
+    const isAllowed = adminIds.includes(actorId) || String(conv.created_by || '') === actorId;
+    if (!isAllowed) {
+      throw new ForbiddenException('Only group admins can add members');
+    }
+
+    const cleanNewIds = (userIdsToAdd || [])
+      .map((id) => String(id).trim())
+      .filter(Boolean);
+    if (cleanNewIds.length === 0) {
+      throw new BadRequestException('At least one user ID is required');
+    }
+
+    const existingParticipants = (conv.participant_ids || []).map(String);
+    const addedUserIds = cleanNewIds.filter((uid) => !existingParticipants.includes(uid));
+    if (addedUserIds.length === 0) {
+      return this.mapConversation(conv);
+    }
+
+    conv.participant_ids = [...new Set([...existingParticipants, ...addedUserIds])];
+    const saved = await this.conversationRepo.save(conv);
+    const mapped = this.mapConversation(saved);
+    this.invalidateCache();
+
+    const allPids = (saved.participant_ids || []).map(String);
+    this.chatGateway.broadcastGroupMembersUpdated(mapped, addedUserIds, [], allPids);
+    this.chatGateway.broadcastConversationUpdate(mapped);
+
+    return mapped;
+  }
+
+  // ADDED: Group member management (remove member or leave group with permission check & real-time broadcast)
+  async removeGroupMember(
+    conversationId: string,
+    targetUserId: string,
+    actingUserId: string,
+  ): Promise<any> {
+    if (!actingUserId || actingUserId === '-1') {
+      throw new ForbiddenException('Authentication is required');
+    }
+    const conv = await this.conversationRepo.findOne({ where: { id: conversationId } });
+    if (!conv) {
+      throw new NotFoundException('Group conversation not found');
+    }
+    if (conv.type !== 'group') {
+      throw new BadRequestException('Members can only be removed from group conversations');
+    }
+
+    const actorId = String(actingUserId);
+    const targetId = String(targetUserId).trim();
+    const adminIds = (conv.admin_ids || []).map(String);
+    const existingParticipants = (conv.participant_ids || []).map(String);
+
+    if (!existingParticipants.includes(targetId)) {
+      throw new NotFoundException('User is not a member of this group');
+    }
+
+    const isAdmin = adminIds.includes(actorId) || String(conv.created_by || '') === actorId;
+    const isSelfLeave = actorId === targetId;
+    if (!isAdmin && !isSelfLeave) {
+      throw new ForbiddenException('Only group admins can remove other members');
+    }
+
+    const nextParticipants = existingParticipants.filter((uid) => uid !== targetId);
+    let nextAdmins = adminIds.filter((uid) => uid !== targetId);
+
+    // Ensure at least one admin remains if other members are still in the group
+    if (nextParticipants.length > 0 && nextAdmins.length === 0) {
+      nextAdmins = [nextParticipants[0]];
+    }
+
+    conv.participant_ids = nextParticipants;
+    conv.admin_ids = nextAdmins;
+    const saved = await this.conversationRepo.save(conv);
+    const mapped = this.mapConversation(saved);
+    this.invalidateCache();
+
+    // Include removed user in broadcast targets so their client immediately removes the group
+    const notifyPids = [...new Set([...nextParticipants, targetId])];
+    this.chatGateway.broadcastGroupMembersUpdated(mapped, [], [targetId], notifyPids);
+    this.chatGateway.broadcastConversationUpdate(mapped);
+
     return mapped;
   }
 
@@ -577,6 +695,7 @@ export class ChatService implements OnModuleInit {
         'm.mentions',
         'm.reactions',
         'm.is_edited',
+        'm.edited_at',
         'm.is_deleted',
         'm.deleted_for',
         'm.deleted_for_everyone',
@@ -600,6 +719,86 @@ export class ChatService implements OnModuleInit {
       ? messages.filter((m) => !Array.isArray(m.deleted_for) || !m.deleted_for.map(String).includes(String(userId)))
       : messages;
     return filtered.map((m) => this.mapMessage(m));
+  }
+
+  // ADDED: Edit message with sender verification, PostgreSQL persistence & real-time broadcast
+  async editMessage(
+    messageId: string,
+    newText: string,
+    actingUserId: string,
+  ): Promise<any> {
+    if (!actingUserId || actingUserId === '-1') {
+      throw new ForbiddenException('Authentication is required');
+    }
+    const trimmed = String(newText || '').trim();
+    if (!trimmed) {
+      throw new BadRequestException('Edited message text cannot be empty');
+    }
+
+    const message = await this.messageRepo.findOne({ where: { id: messageId } });
+    if (!message) {
+      throw new NotFoundException('Message not found');
+    }
+    if (message.deleted_for_everyone || message.is_deleted) {
+      throw new BadRequestException('Deleted messages cannot be edited');
+    }
+    if (String(message.sender_id) !== String(actingUserId)) {
+      throw new ForbiddenException('Only the message sender can edit this message');
+    }
+
+    message.text = trimmed;
+    message.content = trimmed;
+    message.is_edited = true;
+    message.edited_at = new Date();
+    const saved = await this.messageRepo.save(message);
+
+    const conversationId = message.conversation_id || message.chat_id;
+    const conversation = await this.conversationRepo.findOne({ where: { id: conversationId } });
+    const participantIds = (conversation?.participant_ids || []).map(String);
+
+    if (conversation && conversation.last_message) {
+      const msgTs = message.timestamp || message.created_at?.toISOString();
+      if (
+        (conversation.last_message as any).id === message.id ||
+        (conversation.last_message.senderId === message.sender_id &&
+          conversation.last_message.timestamp === msgTs)
+      ) {
+        conversation.last_message = {
+          ...conversation.last_message,
+          text: trimmed,
+        };
+        await this.conversationRepo.save(conversation);
+        this.invalidateCache();
+      }
+    }
+
+    const mapped = this.mapMessage(saved);
+    this.chatGateway.broadcastMessageEdited(conversationId, mapped, participantIds);
+    return mapped;
+  }
+
+  // ADDED: Update user profile picture (avatar_url) in PostgreSQL & broadcast in real time
+  async updateUserAvatar(userId: string, avatarUrl: string | null): Promise<{ userId: string; avatarUrl: string | null }> {
+    if (!userId || userId === '-1') {
+      throw new ForbiddenException('Authentication is required');
+    }
+    const cleanUrl = avatarUrl ? String(avatarUrl).trim() : null;
+    if (cleanUrl && cleanUrl.length > 2 * 1024 * 1024) {
+      throw new BadRequestException('Profile picture is too large (max 2MB)');
+    }
+
+    // UPDATED: Persist avatar in chat_user_profiles (works even when "users" is a view/foreign table)
+    await this.messageRepo.manager.query(
+      `INSERT INTO chat_user_profiles (user_id, avatar_url, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (user_id) DO UPDATE
+         SET avatar_url = EXCLUDED.avatar_url,
+             updated_at = NOW()`,
+      [String(userId), cleanUrl]
+    );
+
+    this.chatGateway.broadcastUserAvatarUpdated(String(userId), cleanUrl);
+    return { userId: String(userId), avatarUrl: cleanUrl };
   }
 
   async deleteMessage(
@@ -1224,6 +1423,8 @@ export class ChatService implements OnModuleInit {
     const nowIso = new Date().toISOString();
     const nowDate = new Date();
     const toUpdate: ChatMessageEntity[] = [];
+    // UPDATED: Track whether ALL group participants have read so group messages only turn blue when all read
+    let allMessagesReadByEveryone = true;
 
     for (const msg of messages) {
       const readBy = msg.read_by || {};
@@ -1244,6 +1445,9 @@ export class ChatService implements OnModuleInit {
 
       const otherParticipants = participants.filter((p) => String(p) !== String(msg.sender_id));
       const allRead = otherParticipants.length === 0 || otherParticipants.every((p) => Boolean(readBy[p]));
+      if (!allRead) {
+        allMessagesReadByEveryone = false;
+      }
 
       if (allRead) {
         if (msg.status !== 'read') {
@@ -1253,9 +1457,11 @@ export class ChatService implements OnModuleInit {
           changed = true;
         }
       } else if (msg.status !== 'read') {
-        msg.status = 'delivered';
-        msg.delivery_status = 'delivered';
-        changed = true;
+        if (msg.status !== 'delivered') {
+          msg.status = 'delivered';
+          msg.delivery_status = 'delivered';
+          changed = true;
+        }
       }
 
       if (changed) {
@@ -1269,9 +1475,13 @@ export class ChatService implements OnModuleInit {
 
     if (conv) {
       if (conv.last_message && String(conv.last_message.senderId) !== String(userId)) {
+        const nextLastStatus =
+          conv.type === 'group' && !allMessagesReadByEveryone
+            ? (conv.last_message.status === 'read' ? 'read' : 'delivered')
+            : 'read';
         conv.last_message = {
           ...conv.last_message,
-          status: 'read',
+          status: nextLastStatus,
           readBy: {
             ...(conv.last_message.readBy || {}),
             [userId]: nowIso,
@@ -1283,13 +1493,6 @@ export class ChatService implements OnModuleInit {
 
     this.invalidateCache(userId);
 
-    /**
-     * Real-time Multi-Session Synchronization via Socket.IO:
-     * 1. Broadcasts unread count reset (0) to this user's personal room `user_${userId}`
-     *    so all active tabs/devices immediately clear their unread badge without refreshing.
-     * 2. Broadcasts read receipt update (`read`) to conversation participants
-     *    so the sender instantly sees double blue ticks.
-     */
     this.chatGateway.broadcastUnreadCount(
       String(userId),
       conversationId,
@@ -1301,6 +1504,8 @@ export class ChatService implements OnModuleInit {
       conversationId,
       chatId: conversationId,
       status: 'read',
+      overallStatus: allMessagesReadByEveryone ? 'read' : 'delivered',
+      allRead: allMessagesReadByEveryone,
       userId,
       timestamp: nowIso,
       messageIds: toUpdate.map((m) => m.id),
@@ -1471,6 +1676,7 @@ export class ChatService implements OnModuleInit {
       mentions: isDeletedForEveryone ? undefined : (entity.mentions || undefined),
       reactions: isDeletedForEveryone ? [] : (entity.reactions || []),
       isEdited: Boolean(entity.is_edited),
+      editedAt: entity.edited_at ? entity.edited_at.toISOString() : undefined,
       isDeleted: isDeletedForEveryone,
       deletedForEveryone: isDeletedForEveryone,
       deletedFor: Array.isArray(entity.deleted_for) ? entity.deleted_for.map(String) : [],

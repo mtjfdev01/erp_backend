@@ -87,6 +87,10 @@ export class ChatMessageEntity {
   @Column({ type: 'boolean', default: false })
   is_edited: boolean;
 
+  // ADDED: Track when a message was last edited
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  edited_at: Date | null;
+
   @Column({ type: 'boolean', default: false })
   is_deleted: boolean;
 
