@@ -48,10 +48,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
   async handleConnection(client: Socket) {
     try {
+      const cookieToken = client.handshake.headers.cookie
+        ?.match(/(?:^|;\s*)jwt=([^;]+)/)?.[1];
       const token =
         client.handshake.auth?.token ||
         (client.handshake.query?.token as string) ||
-        client.handshake.headers?.authorization?.replace('Bearer ', '');
+        client.handshake.headers?.authorization?.replace('Bearer ', '') ||
+        (cookieToken ? decodeURIComponent(cookieToken) : undefined);
 
       let userId = client.handshake.auth?.userId || (client.handshake.query?.userId as string);
 

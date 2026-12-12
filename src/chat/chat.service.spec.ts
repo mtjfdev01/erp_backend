@@ -19,6 +19,9 @@ describe('ChatService.linkMessageToTask', () => {
     create: jest.fn((value) => value),
     findOne: jest.fn(),
     save: jest.fn(),
+    manager: {
+      query: jest.fn(),
+    },
   };
   const conversationRepo = {
     create: jest.fn((value) => value),
@@ -46,6 +49,25 @@ describe('ChatService.linkMessageToTask', () => {
     conversationRepo.findOne.mockResolvedValue({
       participant_ids: ['7', '8'],
     });
+  });
+
+  it('returns the saved profile avatar when listing chat users', async () => {
+    const avatarUrl = 'data:image/jpeg;base64,profile-photo';
+    messageRepo.manager.query.mockResolvedValue([
+      {
+        id: 7,
+        name: 'Sam User',
+        email: 'sam@example.test',
+        avatar_url: avatarUrl,
+      },
+    ]);
+
+    const users = await service.getChatUsers();
+
+    expect(messageRepo.manager.query).toHaveBeenCalledWith(
+      expect.stringContaining("to_jsonb(u)->>'avatar_url'"),
+    );
+    expect(users[0].avatar_url).toBe(avatarUrl);
   });
 
   it('persists the task link for a conversation participant', async () => {
