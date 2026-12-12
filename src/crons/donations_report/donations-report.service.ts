@@ -762,7 +762,7 @@ export class DonationsReportService {
           { paidStatuses: ["completed", "paid", "success"] },
         )
         .andWhere(
-          "DATE(COALESCE(inst.paid_at, inst.created_at)) BETWEEN :startDate AND :endDate",
+          "(COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :startDate AND :endDate",
           { startDate: startDateStr, endDate: endDateStr },
         )
         .getMany();
@@ -785,7 +785,7 @@ export class DonationsReportService {
           pendingStatus: "pending",
         })
         .andWhere(
-          "DATE(COALESCE(inst.paid_at, inst.created_at)) BETWEEN :startDate AND :endDate",
+          "(COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :startDate AND :endDate",
           { startDate: startDateStr, endDate: endDateStr },
         )
         .getMany();
@@ -808,7 +808,7 @@ export class DonationsReportService {
           failedStatus: "failed",
         })
         .andWhere(
-          "DATE(COALESCE(inst.paid_at, inst.created_at)) BETWEEN :startDate AND :endDate",
+          "(COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :startDate AND :endDate",
           { startDate: startDateStr, endDate: endDateStr },
         )
         .getMany();

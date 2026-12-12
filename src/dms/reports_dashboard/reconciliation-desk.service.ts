@@ -247,23 +247,27 @@ export class ReconciliationDeskService {
           SELECT COUNT(*)::int FROM donations
           WHERE is_archived = false
             AND LOWER(COALESCE(status, '')) IN ('completed', 'success', 'paid', 'verified')
-            AND DATE(COALESCE(updated_at, created_at)) = CURRENT_DATE
+            AND (COALESCE(updated_at, created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+              = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Karachi')::date
         ) + (
           SELECT COUNT(*)::int FROM donation_box_donations
           WHERE is_archived = false
             AND status IN ('verified', 'deposited')
-            AND DATE(COALESCE(verified_at, updated_at, created_at)) = CURRENT_DATE
+            AND (COALESCE(verified_at, updated_at, created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+              = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Karachi')::date
         ) AS cnt,
         (
           SELECT COALESCE(SUM(COALESCE(paid_amount, amount, 0)), 0) FROM donations
           WHERE is_archived = false
             AND LOWER(COALESCE(status, '')) IN ('completed', 'success', 'paid', 'verified')
-            AND DATE(COALESCE(updated_at, created_at)) = CURRENT_DATE
+            AND (COALESCE(updated_at, created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+              = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Karachi')::date
         ) + (
           SELECT COALESCE(SUM(COALESCE(collection_amount, 0)), 0) FROM donation_box_donations
           WHERE is_archived = false
             AND status IN ('verified', 'deposited')
-            AND DATE(COALESCE(verified_at, updated_at, created_at)) = CURRENT_DATE
+            AND (COALESCE(verified_at, updated_at, created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+              = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Karachi')::date
         ) AS total
     `);
 

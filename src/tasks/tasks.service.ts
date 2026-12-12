@@ -1992,19 +1992,22 @@ export class TasksService implements OnModuleInit {
       }
     } else {
       if (startDate) {
-        qb.andWhere("subtask.created_at >= :subStartDate", {
-          subStartDate: startDate,
-        });
+        qb.andWhere(
+          "(subtask.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :subStartDate",
+          { subStartDate: startDate },
+        );
       }
       if (endDate) {
-        qb.andWhere("subtask.created_at <= :subEndDate", {
-          subEndDate: endDate,
-        });
+        qb.andWhere(
+          "(subtask.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :subEndDate",
+          { subEndDate: endDate },
+        );
       }
       if (exactDate) {
-        qb.andWhere("DATE(subtask.created_at) = :subExactDate", {
-          subExactDate: exactDate,
-        });
+        qb.andWhere(
+          "(subtask.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date = :subExactDate",
+          { subExactDate: exactDate },
+        );
       }
     }
 
@@ -2209,18 +2212,26 @@ export class TasksService implements OnModuleInit {
           }
         }
       } else {
+        // created_at is UTC wall-clock; filter by Asia/Karachi calendar day
         if (startDate) {
-          qb.andWhere("task.created_at >= :start_date", {
-            start_date: startDate,
-          });
+          qb.andWhere(
+            "(task.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :start_date",
+            { start_date: startDate },
+          );
         }
         if (endDate) {
-          qb.andWhere("task.created_at <= :end_date", { end_date: endDate });
+          qb.andWhere(
+            "(task.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :end_date",
+            { end_date: endDate },
+          );
         }
         if (exactDate) {
-          qb.andWhere("DATE(task.created_at) = :exact_date", {
-            exact_date: exactDate,
-          });
+          qb.andWhere(
+            "(task.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date = :exact_date",
+            {
+              exact_date: exactDate,
+            },
+          );
         }
       }
 
@@ -2608,17 +2619,24 @@ export class TasksService implements OnModuleInit {
         }
       } else {
         if (startDate) {
-          countQb.andWhere("task.created_at >= :start_date", {
-            start_date: startDate,
-          });
+          countQb.andWhere(
+            "(task.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :start_date",
+            { start_date: startDate },
+          );
         }
         if (endDate) {
-          countQb.andWhere("task.created_at <= :end_date", { end_date: endDate });
+          countQb.andWhere(
+            "(task.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :end_date",
+            { end_date: endDate },
+          );
         }
         if (exactDate) {
-          countQb.andWhere("DATE(task.created_at) = :exact_date", {
-            exact_date: exactDate,
-          });
+          countQb.andWhere(
+            "(task.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date = :exact_date",
+            {
+              exact_date: exactDate,
+            },
+          );
         }
       }
 
@@ -3185,7 +3203,7 @@ export class TasksService implements OnModuleInit {
             deptStatusMap[dept] = {};
           });
 
-          const todayIso = new Date().toISOString().slice(0, 10);
+          const todayIso = formatDateOnlyPkt(new Date());
           let overdueCount = 0;
 
           for (const task of singleDay.tasks) {

@@ -2,7 +2,11 @@
  * Date Range Utility
  * Provides reusable date range calculation for summary queries
  * Supports: year, month, week, day, and custom date ranges
+ *
+ * "Now" / defaults use Asia/Karachi calendar (not server UTC).
  */
+
+import { todayYmdInPakistan } from "../pakistan-time.util";
 
 export type DurationType = "year" | "month" | "week" | "day" | "custom";
 
@@ -62,6 +66,16 @@ export class DateRangeUtil {
    * Calculate date range based on options
    * Default: current year if no options provided
    */
+  /** Calendar Y/M/D in Asia/Karachi (business “today”). */
+  private static pakistanNowParts(): {
+    year: number;
+    month: number;
+    day: number;
+  } {
+    const [y, m, d] = todayYmdInPakistan().split("-").map(Number);
+    return { year: y, month: m, day: d };
+  }
+
   static calculateDateRange(options: DateRangeOptions = {}): DateRange {
     const {
       duration = "year",
@@ -73,7 +87,9 @@ export class DateRangeUtil {
       end_date,
     } = options;
 
-    const now = new Date();
+    const pkt = this.pakistanNowParts();
+    // Anchor for week-number helpers (noon UTC avoids DST edge cases; PK has no DST).
+    const now = new Date(Date.UTC(pkt.year, pkt.month - 1, pkt.day, 12, 0, 0));
     let startDate: Date;
     let endDate: Date;
     let description: string;
@@ -93,15 +109,15 @@ export class DateRangeUtil {
         break;
 
       case "year":
-        const targetYear = year || now.getFullYear();
+        const targetYear = year || pkt.year;
         startDate = new Date(targetYear, 0, 1); // January 1
         endDate = new Date(targetYear, 11, 31, 23, 59, 59, 999); // December 31
         description = `Year ${targetYear}`;
         break;
 
       case "month":
-        const targetYearForMonth = year || now.getFullYear();
-        const targetMonth = month || now.getMonth() + 1; // 1-12
+        const targetYearForMonth = year || pkt.year;
+        const targetMonth = month || pkt.month; // 1-12
         if (targetMonth < 1 || targetMonth > 12) {
           throw new Error("Month must be between 1 and 12");
         }
@@ -112,7 +128,7 @@ export class DateRangeUtil {
         break;
 
       case "week":
-        const targetYearForWeek = year || now.getFullYear();
+        const targetYearForWeek = year || pkt.year;
         const targetWeek = week || this.getCurrentWeek(now);
         if (targetWeek < 1 || targetWeek > 52) {
           throw new Error("Week must be between 1 and 52");
@@ -124,9 +140,9 @@ export class DateRangeUtil {
         break;
 
       case "day":
-        const targetYearForDay = year || now.getFullYear();
-        const targetMonthForDay = month || now.getMonth() + 1;
-        const targetDay = day || now.getDate();
+        const targetYearForDay = year || pkt.year;
+        const targetMonthForDay = month || pkt.month;
+        const targetDay = day || pkt.day;
         startDate = new Date(
           targetYearForDay,
           targetMonthForDay - 1,
@@ -149,8 +165,8 @@ export class DateRangeUtil {
         break;
 
       default:
-        // Default to current year
-        const currentYear = now.getFullYear();
+        // Default to current year (Pakistan calendar)
+        const currentYear = pkt.year;
         startDate = new Date(currentYear, 0, 1);
         endDate = new Date(currentYear, 11, 31, 23, 59, 59, 999);
         description = `Current Year ${currentYear}`;

@@ -980,9 +980,12 @@ export class ComplaintsService {
         qb.andWhere("complaint.created_at <= :end_date", { end_date: endDate });
       }
       if (exactDate) {
-        qb.andWhere("DATE(complaint.created_at) = :exact_date", {
-          exact_date: exactDate,
-        });
+        qb.andWhere(
+          "(complaint.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date = :exact_date",
+          {
+            exact_date: exactDate,
+          },
+        );
       }
 
       if (
@@ -1133,9 +1136,12 @@ export class ComplaintsService {
         countQb.andWhere("complaint.created_at <= :end_date", { end_date: endDate });
       }
       if (exactDate) {
-        countQb.andWhere("DATE(complaint.created_at) = :exact_date", {
-          exact_date: exactDate,
-        });
+        countQb.andWhere(
+          "(complaint.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date = :exact_date",
+          {
+            exact_date: exactDate,
+          },
+        );
       }
 
       if (
