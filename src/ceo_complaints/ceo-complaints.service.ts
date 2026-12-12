@@ -243,16 +243,28 @@ export class CeoComplaintsService {
     const rangeStart = String(filters.start_date || "").trim();
     const rangeEnd = String(filters.end_date || "").trim();
     if (rangeStart && rangeEnd) {
-      qb.andWhere(`DATE(c.created_at) BETWEEN :rangeStart AND :rangeEnd`, {
-        rangeStart,
-        rangeEnd,
-      });
+      qb.andWhere(
+        `(c.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :rangeStart AND :rangeEnd`,
+        {
+          rangeStart,
+          rangeEnd,
+        },
+      );
     } else if (rangeStart) {
-      qb.andWhere(`DATE(c.created_at) >= :rangeStart`, { rangeStart });
+      qb.andWhere(
+        `(c.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :rangeStart`,
+        { rangeStart },
+      );
     } else if (rangeEnd) {
-      qb.andWhere(`DATE(c.created_at) <= :rangeEnd`, { rangeEnd });
+      qb.andWhere(
+        `(c.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :rangeEnd`,
+        { rangeEnd },
+      );
     } else if (exactDate) {
-      qb.andWhere(`DATE(c.created_at) = :exactDate`, { exactDate });
+      qb.andWhere(
+        `(c.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date = :exactDate`,
+        { exactDate },
+      );
     }
 
     const total = await qb.clone().getCount();

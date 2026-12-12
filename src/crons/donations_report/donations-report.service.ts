@@ -33,6 +33,23 @@ export interface ChannelBreakdown {
   inKind: CountAmount & { byType: ByDonationType };
 }
 
+/** Pending amounts split by channel (mirrors completed byChannel). */
+export interface PendingChannelBreakdown {
+  online: CountAmount & { gateways: OnlineGatewayBreakdown };
+  offline: CountAmount;
+  inKind: CountAmount;
+  recurring: CountAmount;
+  /** Catch-all pending not classified above (rarely used). */
+  other: CountAmount;
+}
+
+/** Failed amounts split by channel (mirrors pendingByChannel). */
+export interface FailedChannelBreakdown {
+  online: CountAmount & { gateways: OnlineGatewayBreakdown };
+  offline: CountAmount;
+  recurring: CountAmount;
+}
+
 export interface DonationBoxBreakdown {
   completed: CountAmount;
   pending: CountAmount;
@@ -65,6 +82,8 @@ export interface DonationReportData {
     };
   };
   byChannel: ChannelBreakdown;
+  pendingByChannel: PendingChannelBreakdown;
+  failedByChannel: FailedChannelBreakdown;
   donationBox: DonationBoxBreakdown;
   byProject: Array<{
     projectId: string;
@@ -88,6 +107,9 @@ export interface ReportPeriod {
 @Injectable()
 export class DonationsReportService {
   private readonly logger = new Logger(DonationsReportService.name);
+
+  /** Cron + report calendar use Pakistan time (matches donations-report-cron). */
+  private readonly REPORT_TIMEZONE = "Asia/Karachi";
 
   // Project mapping - IDs stored in project_name column
   private readonly PROJECTS = [
@@ -143,6 +165,40 @@ export class DonationsReportService {
     };
   }
 
+  private emptyPendingByChannel(): PendingChannelBreakdown {
+    return {
+      online: {
+        count: 0,
+        amount: 0,
+        gateways: {
+          payfast: this.emptyCountAmount(),
+          alfalah: this.emptyCountAmount(),
+          other: this.emptyCountAmount(),
+        },
+      },
+      offline: this.emptyCountAmount(),
+      inKind: this.emptyCountAmount(),
+      recurring: this.emptyCountAmount(),
+      other: this.emptyCountAmount(),
+    };
+  }
+
+  private emptyFailedByChannel(): FailedChannelBreakdown {
+    return {
+      online: {
+        count: 0,
+        amount: 0,
+        gateways: {
+          payfast: this.emptyCountAmount(),
+          alfalah: this.emptyCountAmount(),
+          other: this.emptyCountAmount(),
+        },
+      },
+      offline: this.emptyCountAmount(),
+      recurring: this.emptyCountAmount(),
+    };
+  }
+
   private bumpCountAmount(bucket: CountAmount, amount: number) {
     bucket.count++;
     bucket.amount += amount;
@@ -162,6 +218,7 @@ export class DonationsReportService {
 
   private formatTimeLabel(date: Date): string {
     return date.toLocaleTimeString("en-US", {
+      timeZone: this.REPORT_TIMEZONE,
       hour: "numeric",
       minute: "2-digit",
       hour12: true,
@@ -170,11 +227,79 @@ export class DonationsReportService {
 
   private formatDateLabel(date: Date): string {
     return date.toLocaleDateString("en-US", {
+      timeZone: this.REPORT_TIMEZONE,
       weekday: "long",
       year: "numeric",
       month: "long",
       day: "numeric",
     });
+  }
+
+  /** Calendar Y/M/D (and optional time) in REPORT_TIMEZONE. */
+  private getDatePartsInTimeZone(date: Date = new Date()) {
+    const dtf = new Intl.DateTimeFormat("en-US", {
+      timeZone: this.REPORT_TIMEZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const map: Record<string, string> = {};
+    for (const part of dtf.formatToParts(date)) {
+      if (part.type !== "literal") map[part.type] = part.value;
+    }
+    return {
+      year: Number(map.year),
+      month: Number(map.month),
+      day: Number(map.day),
+      hour: Number(map.hour === "24" ? "0" : map.hour),
+      minute: Number(map.minute),
+      second: Number(map.second),
+    };
+  }
+
+  /**
+   * Wall-clock time in Asia/Karachi → UTC Date.
+   * Pakistan has no DST (always UTC+5).
+   */
+  private karachiWallToUtcDate(
+    year: number,
+    month: number,
+    day: number,
+    hour = 0,
+    minute = 0,
+    second = 0,
+    ms = 0,
+  ): Date {
+    return new Date(
+      Date.UTC(year, month - 1, day, hour - 5, minute, second, ms),
+    );
+  }
+
+  /** Yesterday's calendar date in Asia/Karachi (Y/M/D). */
+  private getKarachiYesterdayParts() {
+    const today = this.getDatePartsInTimeZone(new Date());
+    const cursor = new Date(
+      Date.UTC(today.year, today.month - 1, today.day, 12, 0, 0),
+    );
+    cursor.setUTCDate(cursor.getUTCDate() - 1);
+    return {
+      year: cursor.getUTCFullYear(),
+      month: cursor.getUTCMonth() + 1,
+      day: cursor.getUTCDate(),
+    };
+  }
+
+  private formatDateForQuery(date: Date): string {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: this.REPORT_TIMEZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(date);
   }
 
   private isInKindDonation(donation: Donation): boolean {
@@ -313,29 +438,41 @@ export class DonationsReportService {
   }
 
   /**
-   * Generate daily report for previous day (12:00 AM – 11:59 PM local).
-   * When cron runs at 3 AM, it reports the previous calendar day.
+   * Generate daily report for previous calendar day in Asia/Karachi
+   * (12:01 AM – 12:00 PM). Cron at 3 AM Karachi must not use server UTC
+   * local midnight math or "yesterday" slips back an extra day.
    */
   async generateDailyReport(): Promise<DonationReportData> {
-    // Yesterday 12:00 AM
-    const yesterday = new Date();
-    yesterday.setDate(yesterday.getDate() - 1);
-    yesterday.setHours(0, 0, 0, 0);
+    const y = this.getKarachiYesterdayParts();
+    const startDate = this.karachiWallToUtcDate(
+      y.year,
+      y.month,
+      y.day,
+      0,
+      1,
+      0,
+      0,
+    );
+    const endDate = this.karachiWallToUtcDate(
+      y.year,
+      y.month,
+      y.day,
+      12,
+      0,
+      0,
+      0,
+    );
 
-    // Yesterday 11:59:59.999 PM (end of day)
-    const endDate = new Date(yesterday);
-    endDate.setHours(23, 59, 59, 999);
-
-    const startTimeLabel = this.formatTimeLabel(yesterday);
+    const startTimeLabel = this.formatTimeLabel(startDate);
     const endTimeLabel = this.formatTimeLabel(endDate);
 
     const period: ReportPeriod = {
-      startDate: yesterday,
-      endDate: endDate,
+      startDate,
+      endDate,
       type: "daily",
       startTimeLabel,
       endTimeLabel,
-      label: `Daily Report - ${this.formatDateLabel(yesterday)} (${startTimeLabel} – ${endTimeLabel})`,
+      label: `Daily Report - ${this.formatDateLabel(startDate)} (${startTimeLabel} – ${endTimeLabel})`,
     };
 
     return this.generateReport(period);
@@ -469,18 +606,9 @@ export class DonationsReportService {
     try {
       this.logger.log(`Generating ${period.type} report for ${period.label}`);
 
-      // Format dates for SQL query (YYYY-MM-DD)
-      // Use date-only format for PostgreSQL DATE column comparison
-      // Convert to local date string to avoid timezone issues
-      const formatDateForQuery = (date: Date): string => {
-        const year = date.getFullYear();
-        const month = String(date.getMonth() + 1).padStart(2, "0");
-        const day = String(date.getDate()).padStart(2, "0");
-        return `${year}-${month}-${day}`;
-      };
-
-      const startDateStr = formatDateForQuery(period.startDate);
-      const endDateStr = formatDateForQuery(period.endDate);
+      // YYYY-MM-DD in Asia/Karachi (not server local TZ)
+      const startDateStr = this.formatDateForQuery(period.startDate);
+      const endDateStr = this.formatDateForQuery(period.endDate);
 
       // Base query builder - using date column (DATE type) for filtering
       const baseQuery = this.donationRepository
@@ -516,6 +644,9 @@ export class DonationsReportService {
         recurring: this.emptyChannelBucket(),
         inKind: this.emptyChannelBucket(),
       };
+
+      const pendingByChannel = this.emptyPendingByChannel();
+      const failedByChannel = this.emptyFailedByChannel();
 
       const donationBox: DonationBoxBreakdown = {
         completed: { count: 0, amount: 0 },
@@ -577,6 +708,20 @@ export class DonationsReportService {
         } else if (status === "pending" || status === "registered") {
           this.bumpSummaryPending(summary, amount, donationType);
 
+          if (channelKey === "online") {
+            this.bumpCountAmount(pendingByChannel.online, amount);
+            this.bumpCountAmount(
+              pendingByChannel.online.gateways[this.getOnlineGateway(donation)],
+              amount,
+            );
+          } else if (channelKey === "offline") {
+            this.bumpCountAmount(pendingByChannel.offline, amount);
+          } else if (channelKey === "inKind") {
+            this.bumpCountAmount(pendingByChannel.inKind, amount);
+          } else {
+            this.bumpCountAmount(pendingByChannel.other, amount);
+          }
+
           project.pending.count++;
           project.pending.amount += amount;
           project.byType[donationType].count++;
@@ -586,6 +731,16 @@ export class DonationsReportService {
           summary.totalFailed.amount += amount;
           summary.totalFailed.byType[donationType].count++;
           summary.totalFailed.byType[donationType].amount += amount;
+
+          if (channelKey === "online") {
+            this.bumpCountAmount(failedByChannel.online, amount);
+            this.bumpCountAmount(
+              failedByChannel.online.gateways[this.getOnlineGateway(donation)],
+              amount,
+            );
+          } else if (channelKey === "offline") {
+            this.bumpCountAmount(failedByChannel.offline, amount);
+          }
 
           project.failed.count++;
           project.failed.amount += amount;
@@ -607,7 +762,7 @@ export class DonationsReportService {
           { paidStatuses: ["completed", "paid", "success"] },
         )
         .andWhere(
-          "DATE(COALESCE(inst.paid_at, inst.created_at)) BETWEEN :startDate AND :endDate",
+          "(COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :startDate AND :endDate",
           { startDate: startDateStr, endDate: endDateStr },
         )
         .getMany();
@@ -617,6 +772,55 @@ export class DonationsReportService {
         const donationType = this.getDonationType(inst.donation_type);
         this.bumpChannel(byChannel.recurring, amount, donationType);
         this.bumpSummaryReceived(summary, amount, donationType);
+      }
+
+      // Pending recurring installments in the same window
+      const pendingInstallments = await this.recurringDonationRepository
+        .createQueryBuilder("inst")
+        .where("inst.record_type = :installmentTypePending", {
+          installmentTypePending: "installment",
+        })
+        .andWhere("inst.is_archived = false")
+        .andWhere("LOWER(COALESCE(inst.status, '')) = :pendingStatus", {
+          pendingStatus: "pending",
+        })
+        .andWhere(
+          "(COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :startDate AND :endDate",
+          { startDate: startDateStr, endDate: endDateStr },
+        )
+        .getMany();
+
+      for (const inst of pendingInstallments) {
+        const amount = inst.amount ?? 0;
+        const donationType = this.getDonationType(inst.donation_type);
+        this.bumpCountAmount(pendingByChannel.recurring, amount);
+        this.bumpSummaryPending(summary, amount, donationType);
+      }
+
+      // Failed recurring installments in the same window
+      const failedInstallments = await this.recurringDonationRepository
+        .createQueryBuilder("inst")
+        .where("inst.record_type = :installmentTypeFailed", {
+          installmentTypeFailed: "installment",
+        })
+        .andWhere("inst.is_archived = false")
+        .andWhere("LOWER(COALESCE(inst.status, '')) = :failedStatus", {
+          failedStatus: "failed",
+        })
+        .andWhere(
+          "(COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :startDate AND :endDate",
+          { startDate: startDateStr, endDate: endDateStr },
+        )
+        .getMany();
+
+      for (const inst of failedInstallments) {
+        const amount = inst.amount ?? 0;
+        const donationType = this.getDonationType(inst.donation_type);
+        this.bumpCountAmount(failedByChannel.recurring, amount);
+        summary.totalFailed.count++;
+        summary.totalFailed.amount += amount;
+        summary.totalFailed.byType[donationType].count++;
+        summary.totalFailed.byType[donationType].amount += amount;
       }
 
       // Donation box collections — completed (verified/deposited) + pending
@@ -648,6 +852,7 @@ export class DonationsReportService {
         } else if (status === CollectionStatus.PENDING) {
           donationBox.pending.count++;
           donationBox.pending.amount += amount;
+          this.bumpCountAmount(pendingByChannel.other, amount);
           this.bumpSummaryPending(summary, amount, "general");
         }
       }
@@ -673,12 +878,14 @@ export class DonationsReportService {
         },
         summary,
         byChannel,
+        pendingByChannel,
+        failedByChannel,
         donationBox,
         byProject,
       };
 
       this.logger.log(
-        `Report generated successfully: ${summary.totalReceived.count} received, ${summary.totalPending.count} pending, ${summary.totalFailed.count} failed | online=${byChannel.online.amount} (payfast=${byChannel.online.gateways.payfast.amount} alfalah=${byChannel.online.gateways.alfalah.amount} other=${byChannel.online.gateways.other.amount}) offline=${byChannel.offline.amount} recurring=${byChannel.recurring.amount} inKind=${byChannel.inKind.amount} boxCompleted=${donationBox.completed.amount} boxPending=${donationBox.pending.amount}`,
+        `Report generated successfully: ${summary.totalReceived.count} received, ${summary.totalPending.count} pending, ${summary.totalFailed.count} failed | online=${byChannel.online.amount} (payfast=${byChannel.online.gateways.payfast.amount} alfalah=${byChannel.online.gateways.alfalah.amount} other=${byChannel.online.gateways.other.amount}) offline=${byChannel.offline.amount} recurring=${byChannel.recurring.amount} inKind=${byChannel.inKind.amount} | pending online=${pendingByChannel.online.amount} offline=${pendingByChannel.offline.amount} recurring=${pendingByChannel.recurring.amount} | failed online=${failedByChannel.online.amount} offline=${failedByChannel.offline.amount} recurring=${failedByChannel.recurring.amount} boxCompleted=${donationBox.completed.amount} boxPending=${donationBox.pending.amount}`,
       );
 
       return reportData;
@@ -864,8 +1071,45 @@ export class DonationsReportService {
       </td>`;
   }
 
+  /** Smaller nested card for payment-method sub-highlights under Online. */
+  private renderSubMetricCard(opts: {
+    title: string;
+    amount: number;
+    countLabel: string;
+    borderColor: string;
+    amountColor: string;
+  }): string {
+    return `
+      <td style="background-color: #f8fafc; padding: 14px 16px; border-radius: 6px; border: 1px solid #e8eef5; border-left: 3px solid ${opts.borderColor}; vertical-align: top;">
+        <h4 style="margin: 0 0 8px 0; font-size: 13px; font-weight: 600; color: #445;">${opts.title}</h4>
+        <div style="font-size: 17px; font-weight: bold; color: ${opts.amountColor}; margin: 4px 0;">${new Intl.NumberFormat(
+          "en-PK",
+          { style: "currency", currency: "PKR", minimumFractionDigits: 0 },
+        ).format(opts.amount)}</div>
+        <div style="font-size: 12px; color: #777; margin-top: 4px;">${opts.countLabel}</div>
+      </td>`;
+  }
+
+  /** Email-friendly card rows (3 per row for readability). */
+  private renderMetricCardRows(cards: string[], perRow = 3): string {
+    if (!cards.length) return "";
+    const rows: string[] = [];
+    for (let i = 0; i < cards.length; i += perRow) {
+      rows.push(`<tr>${cards.slice(i, i + perRow).join("")}</tr>`);
+    }
+    return rows.join("");
+  }
+
   private generateReportEmailHtml(reportData: DonationReportData): string {
-    const { period, summary, byProject, byChannel, donationBox } = reportData;
+    const {
+      period,
+      summary,
+      byProject,
+      byChannel,
+      pendingByChannel,
+      failedByChannel,
+      donationBox,
+    } = reportData;
 
     const formatCurrency = (amount: number) => {
       return new Intl.NumberFormat("en-PK", {
@@ -922,84 +1166,150 @@ export class DonationsReportService {
             </div>`
         : "";
 
-    const channelCards: string[] = [];
-    if (this.hasAmount(byChannel.online)) {
-      channelCards.push(
-        this.renderMetricCard({
-          title: "🌐 Online",
-          amount: byChannel.online.amount,
-          countLabel: `${byChannel.online.count} completed`,
-          borderColor: "#17a2b8",
-          amountColor: "#17a2b8",
-        }),
-      );
-    }
-    if (this.hasAmount(byChannel.online.gateways.payfast)) {
-      channelCards.push(
-        this.renderMetricCard({
-          title: "💳 Payfast",
-          amount: byChannel.online.gateways.payfast.amount,
-          countLabel: `${byChannel.online.gateways.payfast.count} completed (online)`,
-          borderColor: "#0d6efd",
-          amountColor: "#0d6efd",
-        }),
-      );
-    }
-    if (this.hasAmount(byChannel.online.gateways.alfalah)) {
-      channelCards.push(
-        this.renderMetricCard({
-          title: "🏦 Alfalah",
-          amount: byChannel.online.gateways.alfalah.amount,
-          countLabel: `${byChannel.online.gateways.alfalah.count} completed (online)`,
-          borderColor: "#198754",
-          amountColor: "#198754",
-        }),
-      );
-    }
-    if (this.hasAmount(byChannel.offline)) {
-      channelCards.push(
-        this.renderMetricCard({
-          title: "🏢 Offline",
-          amount: byChannel.offline.amount,
-          countLabel: `${byChannel.offline.count} completed`,
-          borderColor: "#6f42c1",
-          amountColor: "#6f42c1",
-        }),
-      );
-    }
-    if (this.hasAmount(byChannel.recurring)) {
-      channelCards.push(
-        this.renderMetricCard({
-          title: "🔄 Recurring",
-          amount: byChannel.recurring.amount,
-          countLabel: `${byChannel.recurring.count} paid installments`,
-          borderColor: "#fd7e14",
-          amountColor: "#fd7e14",
-        }),
-      );
-    }
-    if (this.hasAmount(byChannel.inKind)) {
-      channelCards.push(
-        this.renderMetricCard({
-          title: "🎁 In-Kind",
-          amount: byChannel.inKind.amount,
-          countLabel: `${byChannel.inKind.count} completed`,
-          borderColor: "#20c997",
-          amountColor: "#20c997",
-        }),
-      );
-    }
+    // By Channel: Online / Offline / Recurring are top-level.
+    // Payfast / Alfalah are nested sub-highlights under Online only.
+    const onlineTotalCards = [
+      this.renderMetricCard({
+        title: "✅ Online Completed",
+        amount: byChannel.online.amount,
+        countLabel: `${byChannel.online.count} completed`,
+        borderColor: "#17a2b8",
+        amountColor: "#17a2b8",
+      }),
+      this.renderMetricCard({
+        title: "⏳ Online Pending",
+        amount: pendingByChannel.online.amount,
+        countLabel: `${pendingByChannel.online.count} pending`,
+        borderColor: "#ffc107",
+        amountColor: "#d39e00",
+      }),
+      this.renderMetricCard({
+        title: "❌ Online Failed",
+        amount: failedByChannel.online.amount,
+        countLabel: `${failedByChannel.online.count} failed`,
+        borderColor: "#dc3545",
+        amountColor: "#dc3545",
+      }),
+    ];
 
-    const channelSection =
-      channelCards.length > 0
-        ? `
+    const onlineMethodCards = [
+      this.renderSubMetricCard({
+        title: "Payfast Completed",
+        amount: byChannel.online.gateways.payfast.amount,
+        countLabel: `${byChannel.online.gateways.payfast.count} completed`,
+        borderColor: "#0d6efd",
+        amountColor: "#0d6efd",
+      }),
+      this.renderSubMetricCard({
+        title: "Payfast Pending",
+        amount: pendingByChannel.online.gateways.payfast.amount,
+        countLabel: `${pendingByChannel.online.gateways.payfast.count} pending`,
+        borderColor: "#0d6efd",
+        amountColor: "#0d6efd",
+      }),
+      this.renderSubMetricCard({
+        title: "Alfalah Completed",
+        amount: byChannel.online.gateways.alfalah.amount,
+        countLabel: `${byChannel.online.gateways.alfalah.count} completed`,
+        borderColor: "#198754",
+        amountColor: "#198754",
+      }),
+      this.renderSubMetricCard({
+        title: "Alfalah Pending",
+        amount: pendingByChannel.online.gateways.alfalah.amount,
+        countLabel: `${pendingByChannel.online.gateways.alfalah.count} pending`,
+        borderColor: "#198754",
+        amountColor: "#198754",
+      }),
+      this.renderSubMetricCard({
+        title: "Other Methods Completed",
+        amount: byChannel.online.gateways.other.amount,
+        countLabel: `${byChannel.online.gateways.other.count} completed`,
+        borderColor: "#6610f2",
+        amountColor: "#6610f2",
+      }),
+      this.renderSubMetricCard({
+        title: "Other Methods Pending",
+        amount: pendingByChannel.online.gateways.other.amount,
+        countLabel: `${pendingByChannel.online.gateways.other.count} pending`,
+        borderColor: "#6610f2",
+        amountColor: "#6610f2",
+      }),
+    ];
+
+    const offlineCards = [
+      this.renderMetricCard({
+        title: "✅ Offline Completed",
+        amount: byChannel.offline.amount,
+        countLabel: `${byChannel.offline.count} completed`,
+        borderColor: "#6f42c1",
+        amountColor: "#6f42c1",
+      }),
+      this.renderMetricCard({
+        title: "⏳ Offline Pending",
+        amount: pendingByChannel.offline.amount,
+        countLabel: `${pendingByChannel.offline.count} pending`,
+        borderColor: "#ffc107",
+        amountColor: "#d39e00",
+      }),
+      this.renderMetricCard({
+        title: "❌ Offline Failed",
+        amount: failedByChannel.offline.amount,
+        countLabel: `${failedByChannel.offline.count} failed`,
+        borderColor: "#dc3545",
+        amountColor: "#dc3545",
+      }),
+    ];
+
+    const recurringCards = [
+      this.renderMetricCard({
+        title: "✅ Recurring Completed",
+        amount: byChannel.recurring.amount,
+        countLabel: `${byChannel.recurring.count} paid installments`,
+        borderColor: "#fd7e14",
+        amountColor: "#fd7e14",
+      }),
+      this.renderMetricCard({
+        title: "⏳ Recurring Pending",
+        amount: pendingByChannel.recurring.amount,
+        countLabel: `${pendingByChannel.recurring.count} installments`,
+        borderColor: "#ffc107",
+        amountColor: "#d39e00",
+      }),
+      this.renderMetricCard({
+        title: "❌ Recurring Failed",
+        amount: failedByChannel.recurring.amount,
+        countLabel: `${failedByChannel.recurring.count} installments`,
+        borderColor: "#dc3545",
+        amountColor: "#dc3545",
+      }),
+    ];
+
+    const channelSection = `
             <div class="section">
               <h2>By Channel</h2>
+
+              <h3 style="margin: 8px 0 4px 0; color: #17a2b8;">🌐 Online</h3>
               <table class="summary-grid" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 15px;">
-                <tr>${channelCards.join("")}</tr>
+                ${this.renderMetricCardRows(onlineTotalCards)}
               </table>
-            </div>`
-        : "";
+              <div style="margin: 4px 0 0 12px; padding: 12px 12px 4px 12px; background-color: #f3f8fb; border-radius: 8px; border-left: 3px solid #17a2b8;">
+                <p style="margin: 0 0 4px 4px; font-size: 12px; font-weight: 600; color: #5a7a88; text-transform: uppercase; letter-spacing: 0.03em;">Payment methods (within Online)</p>
+                <table class="summary-grid" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 10px;">
+                  ${this.renderMetricCardRows(onlineMethodCards)}
+                </table>
+              </div>
+
+              <h3 style="margin: 24px 0 4px 0; color: #6f42c1;">🏢 Offline</h3>
+              <table class="summary-grid" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 15px;">
+                ${this.renderMetricCardRows(offlineCards)}
+              </table>
+
+              <h3 style="margin: 24px 0 4px 0; color: #fd7e14;">🔄 Recurring</h3>
+              <table class="summary-grid" cellpadding="0" cellspacing="0" border="0" style="width: 100%; border-collapse: separate; border-spacing: 15px;">
+                ${this.renderMetricCardRows(recurringCards)}
+              </table>
+            </div>`;
 
     const boxCards: string[] = [];
     if (this.hasAmount(donationBox.completed)) {
@@ -1175,7 +1485,15 @@ export class DonationsReportService {
    * Generate text email content
    */
   private generateReportEmailText(reportData: DonationReportData): string {
-    const { period, summary, byProject, byChannel, donationBox } = reportData;
+    const {
+      period,
+      summary,
+      byProject,
+      byChannel,
+      pendingByChannel,
+      failedByChannel,
+      donationBox,
+    } = reportData;
 
     const formatCurrency = (amount: number) => {
       return new Intl.NumberFormat("en-PK", {
@@ -1203,42 +1521,27 @@ export class DonationsReportService {
     }
     text += `\n`;
 
-    const channelLines: string[] = [];
-    if (this.hasAmount(byChannel.online)) {
-      channelLines.push(
-        `Online: ${formatCurrency(byChannel.online.amount)} (${byChannel.online.count} completed)`,
-      );
-    }
-    if (this.hasAmount(byChannel.online.gateways.payfast)) {
-      channelLines.push(
-        `Payfast: ${formatCurrency(byChannel.online.gateways.payfast.amount)} (${byChannel.online.gateways.payfast.count} completed)`,
-      );
-    }
-    if (this.hasAmount(byChannel.online.gateways.alfalah)) {
-      channelLines.push(
-        `Alfalah: ${formatCurrency(byChannel.online.gateways.alfalah.amount)} (${byChannel.online.gateways.alfalah.count} completed)`,
-      );
-    }
-    if (this.hasAmount(byChannel.offline)) {
-      channelLines.push(
-        `Offline: ${formatCurrency(byChannel.offline.amount)} (${byChannel.offline.count} completed)`,
-      );
-    }
-    if (this.hasAmount(byChannel.recurring)) {
-      channelLines.push(
-        `Recurring: ${formatCurrency(byChannel.recurring.amount)} (${byChannel.recurring.count} paid installments)`,
-      );
-    }
-    if (this.hasAmount(byChannel.inKind)) {
-      channelLines.push(
-        `In-Kind: ${formatCurrency(byChannel.inKind.amount)} (${byChannel.inKind.count} completed)`,
-      );
-    }
-    if (channelLines.length) {
-      text += `BY CHANNEL\n`;
-      text += `----------\n`;
-      text += `${channelLines.join("\n")}\n\n`;
-    }
+    text += `BY CHANNEL\n`;
+    text += `----------\n`;
+    text += `Online\n`;
+    text += `  Completed: ${formatCurrency(byChannel.online.amount)} (${byChannel.online.count})\n`;
+    text += `  Pending: ${formatCurrency(pendingByChannel.online.amount)} (${pendingByChannel.online.count})\n`;
+    text += `  Failed: ${formatCurrency(failedByChannel.online.amount)} (${failedByChannel.online.count})\n`;
+    text += `  Payment methods (within Online):\n`;
+    text += `    Payfast Completed: ${formatCurrency(byChannel.online.gateways.payfast.amount)} (${byChannel.online.gateways.payfast.count})\n`;
+    text += `    Payfast Pending: ${formatCurrency(pendingByChannel.online.gateways.payfast.amount)} (${pendingByChannel.online.gateways.payfast.count})\n`;
+    text += `    Alfalah Completed: ${formatCurrency(byChannel.online.gateways.alfalah.amount)} (${byChannel.online.gateways.alfalah.count})\n`;
+    text += `    Alfalah Pending: ${formatCurrency(pendingByChannel.online.gateways.alfalah.amount)} (${pendingByChannel.online.gateways.alfalah.count})\n`;
+    text += `    Other Methods Completed: ${formatCurrency(byChannel.online.gateways.other.amount)} (${byChannel.online.gateways.other.count})\n`;
+    text += `    Other Methods Pending: ${formatCurrency(pendingByChannel.online.gateways.other.amount)} (${pendingByChannel.online.gateways.other.count})\n`;
+    text += `Offline\n`;
+    text += `  Completed: ${formatCurrency(byChannel.offline.amount)} (${byChannel.offline.count})\n`;
+    text += `  Pending: ${formatCurrency(pendingByChannel.offline.amount)} (${pendingByChannel.offline.count})\n`;
+    text += `  Failed: ${formatCurrency(failedByChannel.offline.amount)} (${failedByChannel.offline.count})\n`;
+    text += `Recurring\n`;
+    text += `  Completed: ${formatCurrency(byChannel.recurring.amount)} (${byChannel.recurring.count})\n`;
+    text += `  Pending: ${formatCurrency(pendingByChannel.recurring.amount)} (${pendingByChannel.recurring.count})\n`;
+    text += `  Failed: ${formatCurrency(failedByChannel.recurring.amount)} (${failedByChannel.recurring.count})\n\n`;
 
     const boxLines: string[] = [];
     if (this.hasAmount(donationBox.completed)) {

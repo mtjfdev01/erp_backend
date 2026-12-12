@@ -160,17 +160,26 @@ export class RecurringReminderLogsService {
       });
     }
     if (filters.date) {
-      qb.andWhere("DATE(log.created_at) = :date", { date: filters.date });
+      qb.andWhere(
+        "(log.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date = :date",
+        { date: filters.date },
+      );
     }
     if (filters.start_date) {
-      qb.andWhere("DATE(log.created_at) >= :start_date", {
-        start_date: filters.start_date,
-      });
+      qb.andWhere(
+        "(log.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :start_date",
+        {
+          start_date: filters.start_date,
+        },
+      );
     }
     if (filters.end_date) {
-      qb.andWhere("DATE(log.created_at) <= :end_date", {
-        end_date: filters.end_date,
-      });
+      qb.andWhere(
+        "(log.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :end_date",
+        {
+          end_date: filters.end_date,
+        },
+      );
     }
 
     const totalItems = await qb.getCount();

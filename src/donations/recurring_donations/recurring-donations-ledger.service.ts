@@ -497,16 +497,28 @@ export class RecurringDonationsLedgerService {
 
     if (!isDatewiseInstallmentFilter) {
       if (rangeStart && rangeEnd) {
-        qb.andWhere(`DATE(rd.created_at) BETWEEN :rangeStart AND :rangeEnd`, {
-          rangeStart,
-          rangeEnd,
-        });
+        qb.andWhere(
+          `(rd.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :rangeStart AND :rangeEnd`,
+          {
+            rangeStart,
+            rangeEnd,
+          },
+        );
       } else if (rangeStart) {
-        qb.andWhere(`DATE(rd.created_at) >= :rangeStart`, { rangeStart });
+        qb.andWhere(
+          `(rd.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :rangeStart`,
+          { rangeStart },
+        );
       } else if (rangeEnd) {
-        qb.andWhere(`DATE(rd.created_at) <= :rangeEnd`, { rangeEnd });
+        qb.andWhere(
+          `(rd.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :rangeEnd`,
+          { rangeEnd },
+        );
       } else if (exactDate) {
-        qb.andWhere(`DATE(rd.created_at) = :exactDate`, { exactDate });
+        qb.andWhere(
+          `(rd.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date = :exactDate`,
+          { exactDate },
+        );
       }
     }
 
@@ -560,7 +572,7 @@ export class RecurringDonationsLedgerService {
         )
         WHEN inst.period_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{4}-[0-9]{2}-[0-9]{2}$'
           THEN split_part(inst.period_key, '_', 1)::date
-        ELSE DATE(COALESCE(inst.paid_at, inst.created_at))
+        ELSE (COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
       END`;
 
       const isWeeklyKeySql = `inst.period_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{4}-[0-9]{2}-[0-9]{2}$'`;

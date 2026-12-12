@@ -573,11 +573,11 @@ export class NewDashboardService {
 
     // Filter by created_at date (YYYY-MM-DD). Uses DATE() to ignore time.
     if (from && to) {
-      qb.andWhere("DATE(r.created_at) BETWEEN :from AND :to", { from, to });
+      qb.andWhere("(r.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :from AND :to", { from, to });
     } else if (from) {
-      qb.andWhere("DATE(r.created_at) >= :from", { from });
+      qb.andWhere("(r.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :from", { from });
     } else if (to) {
-      qb.andWhere("DATE(r.created_at) <= :to", { to });
+      qb.andWhere("(r.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :to", { to });
     }
 
     const raw = await qb.getRawOne<Record<string, string>>();
@@ -620,11 +620,11 @@ export class NewDashboardService {
       .where("r.is_archived = false");
 
     if (from && to) {
-      qb.andWhere("DATE(r.created_at) BETWEEN :from AND :to", { from, to });
+      qb.andWhere("(r.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :from AND :to", { from, to });
     } else if (from) {
-      qb.andWhere("DATE(r.created_at) >= :from", { from });
+      qb.andWhere("(r.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :from", { from });
     } else if (to) {
-      qb.andWhere("DATE(r.created_at) <= :to", { to });
+      qb.andWhere("(r.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :to", { to });
     }
 
     const raw = await qb.getRawOne<Record<string, string>>();
@@ -674,11 +674,11 @@ export class NewDashboardService {
       .where("r.is_archived = false");
 
     if (from && to) {
-      qb.andWhere("DATE(r.created_at) BETWEEN :from AND :to", { from, to });
+      qb.andWhere("(r.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :from AND :to", { from, to });
     } else if (from) {
-      qb.andWhere("DATE(r.created_at) >= :from", { from });
+      qb.andWhere("(r.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :from", { from });
     } else if (to) {
-      qb.andWhere("DATE(r.created_at) <= :to", { to });
+      qb.andWhere("(r.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :to", { to });
     }
 
     const raw = await qb.getRawOne<Record<string, string>>();

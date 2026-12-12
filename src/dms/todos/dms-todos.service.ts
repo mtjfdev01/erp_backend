@@ -558,15 +558,18 @@ export class DmsTodosService {
   }
 
   async getSummary(currentUserId: number, mineOnly = true) {
-    const today = new Date();
-    const todayStr = this.toDateOnlyString(today);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const tomorrowStr = this.toDateOnlyString(tomorrow);
-    const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
-    const monthEnd = new Date(today.getFullYear(), today.getMonth() + 1, 0);
-    const monthStartStr = this.toDateOnlyString(monthStart);
-    const monthEndStr = this.toDateOnlyString(monthEnd);
+    const todayStr = this.todayInKarachi();
+    const [y, m, d] = todayStr.split("-").map(Number);
+    const tomorrow = new Date(Date.UTC(y, m - 1, d + 1, 12, 0, 0));
+    const tomorrowStr = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Karachi",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(tomorrow);
+    const monthStartStr = `${y}-${String(m).padStart(2, "0")}-01`;
+    const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const monthEndStr = `${y}-${String(m).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
 
     const base = this.todoRepository
       .createQueryBuilder("todo")
@@ -598,12 +601,14 @@ export class DmsTodosService {
       .clone()
       .andWhere("todo.status = :status", { status: DmsTodoStatus.COMPLETED })
       .andWhere("todo.completed_at IS NOT NULL")
-      .andWhere("DATE(todo.completed_at) >= :monthStart", {
-        monthStart: monthStartStr,
-      })
-      .andWhere("DATE(todo.completed_at) <= :monthEnd", {
-        monthEnd: monthEndStr,
-      })
+      .andWhere(
+        "(todo.completed_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date >= :monthStart",
+        { monthStart: monthStartStr },
+      )
+      .andWhere(
+        "(todo.completed_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date <= :monthEnd",
+        { monthEnd: monthEndStr },
+      )
       .getCount();
 
     const completedTotal = await base
