@@ -37,7 +37,7 @@ export class ChatService implements OnModuleInit {
     try {
       const rawUsers = await this.messageRepo.manager.query(
         `SELECT u.id, u.name, u.email, u.role, u.status, u.department_id,
-                COALESCE(p.avatar_url, u.avatar_url) AS avatar_url
+                COALESCE(p.avatar_url, to_jsonb(u)->>'avatar_url') AS avatar_url
          FROM users u
          LEFT JOIN chat_user_profiles p ON p.user_id = u.id::text
          ORDER BY u.id ASC`

@@ -8,6 +8,7 @@ import { ChatService } from './chat.service';
 import { ChatPushService } from './chat-push.service';
 import { ChatPushController } from './chat-push.controller';
 import { ChatController } from './chat.controller';
+import { ChatSessionController } from './chat-session.controller';
 import { ChatGateway } from './chat.gateway';
 import { ChatJwtGuard } from './guards/chat-jwt.guard';
 import { TasksModule } from '../tasks/tasks.module';
@@ -24,7 +25,7 @@ import { TasksModule } from '../tasks/tasks.module';
     }),
     forwardRef(() => TasksModule),
   ],
-  controllers: [ChatController, ChatPushController],
+  controllers: [ChatController, ChatPushController, ChatSessionController],
   providers: [ChatService, ChatPushService, ChatGateway, ChatJwtGuard],
   exports: [ChatService, ChatPushService, ChatGateway, ChatJwtGuard],
 })
