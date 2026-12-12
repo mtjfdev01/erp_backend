@@ -413,10 +413,20 @@ export class DonationBoxService {
       // Create donation box entity
       const { assigned_user_ids, ...boxData } = createDonationBoxDto;
       const auditUserId = this.donationBoxAuditUserId(currentUser?.id);
-      // Auto Unit ID: CITY-SIZE-N (size-independent sequence). Keep manual value if provided.
+      const explicitCityId =
+        boxData.city_id != null &&
+        Number.isFinite(Number(boxData.city_id)) &&
+        Number(boxData.city_id) > 0
+          ? Number(boxData.city_id)
+          : null;
+      const resolvedCityId = await this.resolveCityIdForUnitId(
+        explicitCityId,
+        boxData.route_id ?? route?.id ?? null,
+      );
+      // Auto Unit ID: CITY-SIZE-N when city is known. Optional — skip if no city.
       const normalizedBoxIdNo = await this.resolveBoxIdNoForCreate(
         boxData.box_id_no,
-        boxData.city_id,
+        resolvedCityId,
         boxData.box_type,
       );
       const normalizedKeyNo = this.normalizeOptionalText(boxData.key_no);
@@ -428,7 +438,7 @@ export class DonationBoxService {
         box_id_no: normalizedBoxIdNo,
         key_no: normalizedKeyNo,
         route_id: boxData.route_id ?? null,
-        city_id: boxData.city_id ?? null,
+        city_id: explicitCityId ?? resolvedCityId,
         require_collection_location: hasGps,
         ...(auditUserId != null
           ? { created_by: { id: auditUserId } as any }
@@ -745,6 +755,7 @@ export class DonationBoxService {
     if (t === BoxType.SMALL || t === "small") return "S";
     if (t === BoxType.LARGE || t === "large") return "L";
     if (t === BoxType.CUSTOM || t === "custom") return "C";
+    // medium, medium_star, premium, standard, etc. → M
     return "M";
   }
 
@@ -756,84 +767,110 @@ export class DonationBoxService {
     return letters.slice(0, 10) || "UNK";
   }
 
+  /**
+   * Prefer explicit city_id; otherwise first city linked to the route.
+   * Returns null when neither is available (Unit ID stays optional).
+   */
+  private async resolveCityIdForUnitId(
+    cityId?: number | null,
+    routeId?: number | null,
+  ): Promise<number | null> {
+    if (cityId != null && Number.isFinite(Number(cityId)) && Number(cityId) > 0) {
+      return Number(cityId);
+    }
+    if (routeId != null && Number.isFinite(Number(routeId)) && Number(routeId) > 0) {
+      const routeWithCities = await this.routeRepository.findOne({
+        where: { id: Number(routeId) },
+        relations: ["cities"],
+      });
+      const fromRoute = routeWithCities?.cities?.find((c) => c?.id != null);
+      if (fromRoute?.id) return Number(fromRoute.id);
+    }
+    return null;
+  }
+
   private async resolveCityCodeForUnitId(
     cityId?: number | null,
-  ): Promise<string> {
+  ): Promise<string | null> {
     if (cityId == null || !Number.isFinite(Number(cityId))) {
-      throw new BadRequestException(
-        "city_id is required to auto-generate Unit ID",
-      );
+      return null;
     }
     const city = await this.cityRepository.findOne({
       where: { id: Number(cityId) },
     });
     if (!city) {
-      throw new NotFoundException(`City with ID ${cityId} not found`);
+      return null;
     }
     if (city.code?.trim()) {
       return this.normalizeCityCode(city.code);
     }
+    // Fallback: first 3 letters of city name (e.g. Lahore → LAH)
     return this.normalizeCityCode(String(city.name || "").slice(0, 3));
   }
 
   /**
    * Unit ID format: {CITY_CODE}-{SIZE}-{N}
-   * e.g. ABH-M-3, ABH-S-154
-   * N is city-wide and size-independent (max existing suffix for that city code + 1).
+   * e.g. SWL-S-61 → next SWL-S-62
+   * N = (count of boxes for that city_id) + 1 (+ attempt offset on collision).
+   * Size letter comes from the new box type; sequence is city-wide.
    * Never rewrites existing box_id_no values.
    */
   private async generateNextUnitId(
     cityId?: number | null,
     boxType?: string | null,
-  ): Promise<string> {
+    sequence?: number,
+  ): Promise<string | null> {
     const cityCode = await this.resolveCityCodeForUnitId(cityId);
+    if (!cityCode) return null;
     const sizeLetter = this.boxTypeSizeLetter(boxType);
-    const pattern = `^${cityCode}-[A-Za-z]+-[0-9]+$`;
-    // Include archived rows so unique(box_id_no) never collides with historical IDs.
-    const rows = await this.donationBoxRepository
-      .createQueryBuilder("b")
-      .select("b.box_id_no", "box_id_no")
-      .where("b.box_id_no IS NOT NULL")
-      .andWhere("b.box_id_no ~* :pat", { pat: pattern })
-      .getRawMany();
 
-    let maxSeq = 0;
-    const re = new RegExp(`^${cityCode}-[A-Za-z]+-(\\d+)$`, "i");
-    for (const row of rows) {
-      const match = String(row.box_id_no || "")
-        .trim()
-        .match(re);
-      if (!match) continue;
-      const n = Number.parseInt(match[1], 10);
-      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    let seq = sequence;
+    if (seq == null || !Number.isFinite(seq) || seq < 1) {
+      // Include archived so soft-deleted boxes still advance the counter.
+      const count = await this.donationBoxRepository
+        .createQueryBuilder("b")
+        .where("b.city_id = :cityId", { cityId: Number(cityId) })
+        .getCount();
+      seq = count + 1;
     }
 
-    return `${cityCode}-${sizeLetter}-${maxSeq + 1}`;
+    return `${cityCode}-${sizeLetter}-${seq}`;
   }
 
+  /**
+   * Manual value wins. Otherwise auto CITY-SIZE-N when city is known.
+   * Returns null when skipped (no city / optional) — never blocks save.
+   */
   private async resolveBoxIdNoForCreate(
     provided: unknown,
     cityId?: number | null,
     boxType?: string | null,
-  ): Promise<string> {
+  ): Promise<string | null> {
     const manual = this.normalizeOptionalText(provided);
-    if (manual) return manual;
+    if (manual) return manual.toUpperCase();
 
-    let lastError: unknown = null;
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const candidate = await this.generateNextUnitId(cityId, boxType);
+    if (cityId == null || !Number.isFinite(Number(cityId))) {
+      return null;
+    }
+
+    const count = await this.donationBoxRepository
+      .createQueryBuilder("b")
+      .where("b.city_id = :cityId", { cityId: Number(cityId) })
+      .getCount();
+    let seq = count + 1;
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candidate = await this.generateNextUnitId(cityId, boxType, seq);
+      if (!candidate) return null;
       const clash = await this.donationBoxRepository.findOne({
         where: { box_id_no: candidate },
       });
       if (!clash) return candidate;
-      lastError = new ConflictException(
-        `Unit ID ${candidate} already exists; retrying`,
-      );
+      // Already taken (gaps / manual IDs) — bump and retry.
+      seq += 1;
     }
-    throw (
-      lastError ||
-      new ConflictException("Could not allocate a unique Unit ID")
-    );
+    // Could not allocate uniquely — leave blank (optional field).
+    return null;
   }
 
   /** Resolve city/route for import rows (used by handler for in-file dedupe). */
@@ -1672,6 +1709,34 @@ export class DonationBoxService {
       ) {
         if (donationBox.box_id_no) {
           delete scalarPatch.box_id_no;
+        }
+      }
+
+      // Backfill Unit ID on edit when missing (optional — only if city is known).
+      const existingUnitId = this.normalizeOptionalText(donationBox.box_id_no);
+      const patchUnitId = Object.prototype.hasOwnProperty.call(
+        scalarPatch,
+        "box_id_no",
+      )
+        ? this.normalizeOptionalText(scalarPatch.box_id_no)
+        : null;
+      if (!existingUnitId && !patchUnitId) {
+        const cityForId = await this.resolveCityIdForUnitId(
+          (scalarPatch.city_id as number | null | undefined) ??
+            donationBox.city_id,
+          (scalarPatch.route_id as number | null | undefined) ??
+            donationBox.route_id,
+        );
+        const generated = await this.resolveBoxIdNoForCreate(
+          null,
+          cityForId,
+          (scalarPatch.box_type as string | undefined) ?? donationBox.box_type,
+        );
+        if (generated) {
+          scalarPatch.box_id_no = generated;
+          if (!donationBox.city_id && cityForId) {
+            scalarPatch.city_id = cityForId;
+          }
         }
       }
 
