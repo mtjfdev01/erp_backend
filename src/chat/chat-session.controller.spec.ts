@@ -16,6 +16,10 @@ describe('ChatSessionController', () => {
   };
   let controller: ChatSessionController;
   let response: { cookie: jest.Mock; clearCookie: jest.Mock };
+  const secureRequest = {
+    secure: false,
+    headers: { 'x-forwarded-proto': 'https' },
+  };
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -30,6 +34,7 @@ describe('ChatSessionController', () => {
   it('sets the session as an HttpOnly cookie without returning the JWT', async () => {
     const body = await controller.login(
       { email: 'user@example.test', password: 'password', rememberMe: true },
+      secureRequest as any,
       response as any,
     );
 
@@ -37,7 +42,12 @@ describe('ChatSessionController', () => {
     expect(response.cookie).toHaveBeenCalledWith(
       'jwt',
       'signed-cookie-token',
-      expect.objectContaining({ httpOnly: true, maxAge: 365 * 24 * 60 * 60 * 1000 }),
+      expect.objectContaining({
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        maxAge: 365 * 24 * 60 * 60 * 1000,
+      }),
     );
     expect(authService.login).toHaveBeenCalledWith({ id: '7' });
     expect(jwtService.signAsync).toHaveBeenCalledWith(
@@ -49,6 +59,7 @@ describe('ChatSessionController', () => {
   it('uses the standard one-day session when remember me is disabled', async () => {
     const body = await controller.login(
       { email: 'user@example.test', password: 'password', rememberMe: false },
+      secureRequest as any,
       response as any,
     );
 
@@ -56,7 +67,11 @@ describe('ChatSessionController', () => {
     expect(response.cookie).toHaveBeenCalledWith(
       'jwt',
       'signed-cookie-token',
-      expect.objectContaining({ maxAge: 24 * 60 * 60 * 1000 }),
+      expect.objectContaining({
+        secure: true,
+        sameSite: 'none',
+        maxAge: 24 * 60 * 60 * 1000,
+      }),
     );
     expect(jwtService.signAsync).toHaveBeenCalledWith(
       expect.objectContaining({ id: '7' }),
@@ -67,6 +82,7 @@ describe('ChatSessionController', () => {
   it('exchanges a handoff token for a cookie without returning a JWT', async () => {
     const body = await controller.handoff(
       { token: 'source-token' },
+      secureRequest as any,
       response as any,
     );
 
@@ -74,17 +90,22 @@ describe('ChatSessionController', () => {
     expect(response.cookie).toHaveBeenCalledWith(
       'jwt',
       loginResult.token,
-      expect.objectContaining({ httpOnly: true }),
+      expect.objectContaining({ httpOnly: true, secure: true, sameSite: 'none' }),
     );
     expect(authService.validateToken).toHaveBeenCalledWith('source-token');
   });
 
   it('clears the same HttpOnly session cookie on logout', () => {
-    controller.logout(response as any);
+    controller.logout(secureRequest as any, response as any);
 
     expect(response.clearCookie).toHaveBeenCalledWith(
       'jwt',
-      expect.objectContaining({ httpOnly: true, path: '/' }),
+      expect.objectContaining({
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        path: '/',
+      }),
     );
   });
 });

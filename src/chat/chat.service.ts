@@ -1270,36 +1270,57 @@ export class ChatService implements OnModuleInit {
   }
 
   async reactToMessage(messageId: string, emoji: string, userId: string): Promise<any> {
-    const msg = await this.messageRepo.findOne({ where: { id: messageId } });
-    if (!msg) {
-      throw new Error(`Message not found: ${messageId}`);
+    const actorId = String(userId || '').trim();
+    const reactionEmoji = String(emoji || '').trim();
+    if (!actorId || actorId === '-1') {
+      throw new ForbiddenException('Authentication is required');
+    }
+    if (!reactionEmoji) {
+      throw new BadRequestException('A reaction emoji is required');
     }
 
-    const reactions = msg.reactions || [];
-    const existing = reactions.find((r) => r.emoji === emoji);
-
-    let updatedReactions;
-    if (existing) {
-      if (existing.userIds.includes(userId)) {
-        const newUserIds = existing.userIds.filter((id) => id !== userId);
-        if (newUserIds.length === 0) {
-          updatedReactions = reactions.filter((r) => r.emoji !== emoji);
-        } else {
-          updatedReactions = reactions.map((r) =>
-            r.emoji === emoji ? { ...r, userIds: newUserIds } : r
-          );
-        }
-      } else {
-        updatedReactions = reactions.map((r) =>
-          r.emoji === emoji ? { ...r, userIds: [...r.userIds, userId] } : r
-        );
+    const saved = await this.messageRepo.manager.transaction(async (manager) => {
+      const messageRepository = manager.getRepository(ChatMessageEntity);
+      const msg = await messageRepository.findOne({
+        where: { id: messageId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!msg) {
+        throw new Error(`Message not found: ${messageId}`);
       }
-    } else {
-      updatedReactions = [...reactions, { emoji, userIds: [userId] }];
-    }
 
-    msg.reactions = updatedReactions;
-    const saved = await this.messageRepo.save(msg);
+      const reactionsByEmoji = new Map<string, Set<string>>();
+      for (const reaction of Array.isArray(msg.reactions) ? msg.reactions : []) {
+        if (!reaction?.emoji || !Array.isArray(reaction.userIds)) continue;
+        const existingUserIds = reactionsByEmoji.get(reaction.emoji) || new Set<string>();
+        reaction.userIds.forEach((id) => {
+          const normalizedId = String(id);
+          if (normalizedId !== actorId) existingUserIds.add(normalizedId);
+        });
+        reactionsByEmoji.set(reaction.emoji, existingUserIds);
+      }
+
+      const isRemovingReaction = (msg.reactions || []).some(
+        (reaction) =>
+          reaction?.emoji === reactionEmoji &&
+          Array.isArray(reaction.userIds) &&
+          reaction.userIds.some((id) => String(id) === actorId),
+      );
+
+      if (!isRemovingReaction) {
+        const selectedUserIds = reactionsByEmoji.get(reactionEmoji) || new Set<string>();
+        selectedUserIds.add(actorId);
+        reactionsByEmoji.set(reactionEmoji, selectedUserIds);
+      }
+
+      msg.reactions = Array.from(reactionsByEmoji.entries())
+        .filter(([, userIds]) => userIds.size > 0)
+        .map(([reactionEmojiValue, userIds]) => ({
+          emoji: reactionEmojiValue,
+          userIds: Array.from(userIds),
+        }));
+      return messageRepository.save(msg);
+    });
     const mapped = this.mapMessage(saved);
     const conversation = await this.conversationRepo.findOne({
       where: { id: mapped.chatId },

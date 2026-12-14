@@ -15,12 +15,23 @@ describe('ChatService.linkMessageToTask', () => {
     timestamp: new Date().toISOString(),
     linked_task_id: null,
   };
+  let reactionTransactionQueue: Promise<void> = Promise.resolve();
   const messageRepo = {
     create: jest.fn((value) => value),
     findOne: jest.fn(),
     save: jest.fn(),
     manager: {
       query: jest.fn(),
+      transaction: jest.fn((operation) => {
+        const result = reactionTransactionQueue.then(() =>
+          operation({ getRepository: () => messageRepo }),
+        );
+        reactionTransactionQueue = result.then(
+          () => undefined,
+          () => undefined,
+        );
+        return result;
+      }),
     },
   };
   const conversationRepo = {
@@ -38,6 +49,7 @@ describe('ChatService.linkMessageToTask', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    reactionTransactionQueue = Promise.resolve();
     service = new ChatService(
       messageRepo as any,
       conversationRepo as any,
@@ -137,5 +149,63 @@ describe('ChatService.linkMessageToTask', () => {
       ['7', '8'],
     );
     expect(result.reactions).toEqual([{ emoji: '👍', userIds: ['7'] }]);
+  });
+
+  it('removes the user reaction when they select the same emoji again', async () => {
+    messageRepo.findOne.mockResolvedValueOnce({
+      ...message,
+      reactions: [{ emoji: '👍', userIds: ['7', '8'] }],
+    });
+
+    const result = await service.reactToMessage('message-1', '👍', '7');
+
+    expect(result.reactions).toEqual([{ emoji: '👍', userIds: ['8'] }]);
+  });
+
+  it('replaces the user reaction when they select a different emoji', async () => {
+    messageRepo.findOne.mockResolvedValueOnce({
+      ...message,
+      reactions: [
+        { emoji: '👍', userIds: ['7', '8'] },
+        { emoji: '❤️', userIds: ['9'] },
+      ],
+    });
+
+    const result = await service.reactToMessage('message-1', '❤️', '7');
+
+    expect(result.reactions).toEqual([
+      { emoji: '👍', userIds: ['8'] },
+      { emoji: '❤️', userIds: ['9', '7'] },
+    ]);
+  });
+
+  it('normalizes numeric and string user IDs when toggling a reaction', async () => {
+    messageRepo.findOne.mockResolvedValueOnce({
+      ...message,
+      reactions: [{ emoji: '👍', userIds: [7] }],
+    });
+
+    const result = await service.reactToMessage('message-1', '👍', '7');
+
+    expect(result.reactions).toEqual([]);
+  });
+
+  it('keeps both users in one emoji group when they react concurrently', async () => {
+    let storedReactions: Array<{ emoji: string; userIds: string[] }> = [];
+    messageRepo.findOne.mockImplementation(async () => ({
+      ...message,
+      reactions: storedReactions,
+    }));
+    messageRepo.save.mockImplementation(async (saved) => {
+      storedReactions = saved.reactions;
+      return saved;
+    });
+
+    await Promise.all([
+      service.reactToMessage('message-1', '👍', '7'),
+      service.reactToMessage('message-1', '👍', '8'),
+    ]);
+
+    expect(storedReactions).toEqual([{ emoji: '👍', userIds: ['7', '8'] }]);
   });
 });
