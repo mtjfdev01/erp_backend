@@ -33,6 +33,7 @@ import {
   TaskType,
 } from "../tasks/entities/task.entity";
 import { applyCommonFilters } from "../utils/filters/common-filter.util";
+import { sqlPktToday } from "../utils/pakistan-time.util";
 import { NotificationsService } from "../notifications/notifications.service";
 import { NotificationType } from "../notifications/entities/notification.entity";
 import { CeoNoteAuditService } from "./ceo-note-audit.service";
@@ -770,7 +771,7 @@ export class CeoNotesService {
 
     const overdueQb = qb
       .clone()
-      .andWhere("note.due_date < CURRENT_DATE")
+      .andWhere(`note.due_date < ${sqlPktToday()}`)
       .andWhere("note.status NOT IN (:...completed)", {
         completed: [
           CeoNoteStatus.COMPLETED,

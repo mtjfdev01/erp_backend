@@ -1,6 +1,11 @@
 import { RecurringDonation } from "./entities/recurring-donation.entity";
+import {
+  APP_TIMEZONE,
+  formatYmdInPakistan,
+} from "../../utils/pakistan-time.util";
 
-const PKT_TIMEZONE = "Asia/Karachi";
+/** @deprecated Prefer APP_TIMEZONE */
+const PKT_TIMEZONE = APP_TIMEZONE;
 
 export const RECURRING_BILLING_START_DAY_OF_MONTH = "day_of_month";
 
@@ -18,7 +23,7 @@ export type RecurringBillingStartMode =
 
 /** Today as YYYY-MM-DD in Pakistan time. */
 export function getPktDateString(reference = new Date()): string {
-  return reference.toLocaleDateString("en-CA", { timeZone: PKT_TIMEZONE });
+  return formatYmdInPakistan(reference);
 }
 
 export function getPktDayOfMonth(reference = new Date()): number {

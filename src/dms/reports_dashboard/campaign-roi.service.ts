@@ -41,7 +41,10 @@ export class CampaignRoiService {
         d.campaign_id,
         COALESCE(d.paid_amount, d.amount, 0) AS amount,
         d.donor_id,
-        COALESCE(d.date, d.created_at::date) AS activity_date,
+        COALESCE(
+          d.date,
+          (d.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+        ) AS activity_date,
         COALESCE(NULLIF(TRIM(LOWER(d.utm_source)), ''), 'other / direct') AS source
       FROM donations d
       INNER JOIN campaigns c ON c.id = d.campaign_id
@@ -49,8 +52,14 @@ export class CampaignRoiService {
         AND COALESCE(c.is_archived, false) = false
         AND LOWER(COALESCE(c.status, '')) = 'active'
         AND LOWER(COALESCE(d.status, '')) IN ('completed', 'paid', 'success')
-        AND COALESCE(d.date, d.created_at::date) >= $1::date
-        AND COALESCE(d.date, d.created_at::date) <= $2::date
+        AND COALESCE(
+          d.date,
+          (d.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+        ) >= $1::date
+        AND COALESCE(
+          d.date,
+          (d.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+        ) <= $2::date
       `,
       [rangeStart, rangeEnd],
     );
@@ -60,14 +69,23 @@ export class CampaignRoiService {
       SELECT
         s.campaign_id,
         COALESCE(s.amount, 0) AS amount,
-        COALESCE(s.spend_date, s.created_at::date) AS activity_date
+        COALESCE(
+          s.spend_date,
+          (s.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+        ) AS activity_date
       FROM campaign_ad_spends s
       INNER JOIN campaigns c ON c.id = s.campaign_id
       WHERE COALESCE(s.is_archived, false) = false
         AND COALESCE(c.is_archived, false) = false
         AND LOWER(COALESCE(c.status, '')) = 'active'
-        AND COALESCE(s.spend_date, s.created_at::date) >= $1::date
-        AND COALESCE(s.spend_date, s.created_at::date) <= $2::date
+        AND COALESCE(
+          s.spend_date,
+          (s.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+        ) >= $1::date
+        AND COALESCE(
+          s.spend_date,
+          (s.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+        ) <= $2::date
       `,
       [rangeStart, rangeEnd],
     );

@@ -9,6 +9,11 @@ import {
   DonationBoxDonation,
 } from "../../dms/donation_box/donation_box_donation/entities/donation_box_donation.entity";
 import { EmailService } from "../../email/email.service";
+import {
+  APP_TIMEZONE,
+  sqlDateOrCreatedAtBetweenPktDays,
+  sqlUtcTimestampCoalesceAsPktDate,
+} from "../../utils/pakistan-time.util";
 
 type CountAmount = { count: number; amount: number };
 type ByDonationType = {
@@ -109,7 +114,7 @@ export class DonationsReportService {
   private readonly logger = new Logger(DonationsReportService.name);
 
   /** Cron + report calendar use Pakistan time (matches donations-report-cron). */
-  private readonly REPORT_TIMEZONE = "Asia/Karachi";
+  private readonly REPORT_TIMEZONE = APP_TIMEZONE;
 
   // Project mapping - IDs stored in project_name column
   private readonly PROJECTS = [
@@ -479,37 +484,49 @@ export class DonationsReportService {
   }
 
   /**
-   * Generate weekly report for previous week (Monday to Sunday)
-   * When cron runs on Monday 9 AM, it reports the previous week
+   * Generate weekly report for previous week (Monday–Sunday) in Asia/Karachi.
+   * Monday 9 AM cron → previous Mon–Sun PKT (not server-local week).
    */
   async generateWeeklyReport(): Promise<DonationReportData> {
-    const today = new Date();
-    const dayOfWeek = today.getDay(); // 0 = Sunday, 1 = Monday, etc.
+    const today = this.getDatePartsInTimeZone(new Date());
+    // Noon UTC on PKT Y/M/D → same calendar day; getUTCDay = weekday of that day
+    const dayOfWeek = new Date(
+      Date.UTC(today.year, today.month - 1, today.day, 12, 0, 0),
+    ).getUTCDay();
 
-    // Calculate previous week's Monday
-    // If today is Monday, previous Monday is 7 days ago
-    // If today is Tuesday, previous Monday is 1 day ago
-    // If today is Sunday, previous Monday is 6 days ago
     let daysToPreviousMonday: number;
     if (dayOfWeek === 0) {
-      // Sunday: previous Monday is 6 days ago
       daysToPreviousMonday = 6;
     } else if (dayOfWeek === 1) {
-      // Monday: previous Monday is 7 days ago
       daysToPreviousMonday = 7;
     } else {
-      // Tuesday-Saturday: previous Monday is (dayOfWeek - 1) days ago
-      daysToPreviousMonday = dayOfWeek - 1;
+      daysToPreviousMonday = dayOfWeek - 1 + 7; // previous week's Monday
     }
 
-    const previousMonday = new Date(today);
-    previousMonday.setDate(today.getDate() - daysToPreviousMonday);
-    previousMonday.setHours(0, 0, 0, 0);
+    const monCursor = new Date(
+      Date.UTC(today.year, today.month - 1, today.day, 12, 0, 0),
+    );
+    monCursor.setUTCDate(monCursor.getUTCDate() - daysToPreviousMonday);
+    const monY = monCursor.getUTCFullYear();
+    const monM = monCursor.getUTCMonth() + 1;
+    const monD = monCursor.getUTCDate();
 
-    // Calculate previous week's Sunday (end of previous week)
-    const previousSunday = new Date(previousMonday);
-    previousSunday.setDate(previousMonday.getDate() + 6);
-    previousSunday.setHours(23, 59, 59, 999);
+    const sunCursor = new Date(Date.UTC(monY, monM - 1, monD, 12, 0, 0));
+    sunCursor.setUTCDate(sunCursor.getUTCDate() + 6);
+    const sunY = sunCursor.getUTCFullYear();
+    const sunM = sunCursor.getUTCMonth() + 1;
+    const sunD = sunCursor.getUTCDate();
+
+    const previousMonday = this.karachiWallToUtcDate(monY, monM, monD, 0, 0, 0, 0);
+    const previousSunday = this.karachiWallToUtcDate(
+      sunY,
+      sunM,
+      sunD,
+      23,
+      59,
+      59,
+      999,
+    );
 
     const startTimeLabel = this.formatTimeLabel(previousMonday);
     const endTimeLabel = this.formatTimeLabel(previousSunday);
@@ -521,9 +538,11 @@ export class DonationsReportService {
       startTimeLabel,
       endTimeLabel,
       label: `Weekly Report - ${previousMonday.toLocaleDateString("en-US", {
+        timeZone: this.REPORT_TIMEZONE,
         month: "short",
         day: "numeric",
       })} ${startTimeLabel} to ${previousSunday.toLocaleDateString("en-US", {
+        timeZone: this.REPORT_TIMEZONE,
         month: "short",
         day: "numeric",
         year: "numeric",
@@ -534,25 +553,34 @@ export class DonationsReportService {
   }
 
   /**
-   * Generate monthly report for previous month
+   * Generate monthly report for previous calendar month in Asia/Karachi.
    */
   async generateMonthlyReport(): Promise<DonationReportData> {
-    const today = new Date();
-    const firstDayOfCurrentMonth = new Date(
-      today.getFullYear(),
-      today.getMonth(),
-      1,
-    );
-    const lastDayOfPreviousMonth = new Date(firstDayOfCurrentMonth);
-    lastDayOfPreviousMonth.setDate(0); // Get last day of previous month
-    lastDayOfPreviousMonth.setHours(23, 59, 59, 999);
+    const today = this.getDatePartsInTimeZone(new Date());
+    const cursor = new Date(Date.UTC(today.year, today.month - 1, 1, 12, 0, 0));
+    cursor.setUTCMonth(cursor.getUTCMonth() - 1);
+    const prevY = cursor.getUTCFullYear();
+    const prevM = cursor.getUTCMonth() + 1;
+    const lastDay = new Date(Date.UTC(prevY, prevM, 0)).getUTCDate();
 
-    const firstDayOfPreviousMonth = new Date(
-      today.getFullYear(),
-      today.getMonth() - 1,
+    const firstDayOfPreviousMonth = this.karachiWallToUtcDate(
+      prevY,
+      prevM,
       1,
+      0,
+      0,
+      0,
+      0,
     );
-    firstDayOfPreviousMonth.setHours(0, 0, 0, 0);
+    const lastDayOfPreviousMonth = this.karachiWallToUtcDate(
+      prevY,
+      prevM,
+      lastDay,
+      23,
+      59,
+      59,
+      999,
+    );
 
     const startTimeLabel = this.formatTimeLabel(firstDayOfPreviousMonth);
     const endTimeLabel = this.formatTimeLabel(lastDayOfPreviousMonth);
@@ -566,6 +594,7 @@ export class DonationsReportService {
       label: `Monthly Report - ${firstDayOfPreviousMonth.toLocaleDateString(
         "en-US",
         {
+          timeZone: this.REPORT_TIMEZONE,
           month: "long",
           year: "numeric",
         },
@@ -610,11 +639,13 @@ export class DonationsReportService {
       const startDateStr = this.formatDateForQuery(period.startDate);
       const endDateStr = this.formatDateForQuery(period.endDate);
 
-      // Base query builder - using date column (DATE type) for filtering
+      // Business `date` OR Asia/Karachi day of created_at (covers UTC CURRENT_DATE stamp slip)
       const baseQuery = this.donationRepository
         .createQueryBuilder("donation")
-        .where("donation.date >= :startDate", { startDate: startDateStr })
-        .andWhere("donation.date <= :endDate", { endDate: endDateStr });
+        .where(
+          sqlDateOrCreatedAtBetweenPktDays("donation", "startDate", "endDate"),
+          { startDate: startDateStr, endDate: endDateStr },
+        );
 
       // Get all donations in period
       const allDonations = await baseQuery.getMany();
@@ -762,7 +793,7 @@ export class DonationsReportService {
           { paidStatuses: ["completed", "paid", "success"] },
         )
         .andWhere(
-          "(COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :startDate AND :endDate",
+          `${sqlUtcTimestampCoalesceAsPktDate(["inst.paid_at", "inst.created_at"])} BETWEEN :startDate AND :endDate`,
           { startDate: startDateStr, endDate: endDateStr },
         )
         .getMany();
@@ -785,7 +816,7 @@ export class DonationsReportService {
           pendingStatus: "pending",
         })
         .andWhere(
-          "(COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :startDate AND :endDate",
+          `${sqlUtcTimestampCoalesceAsPktDate(["inst.paid_at", "inst.created_at"])} BETWEEN :startDate AND :endDate`,
           { startDate: startDateStr, endDate: endDateStr },
         )
         .getMany();
@@ -808,7 +839,7 @@ export class DonationsReportService {
           failedStatus: "failed",
         })
         .andWhere(
-          "(COALESCE(inst.paid_at, inst.created_at) AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date BETWEEN :startDate AND :endDate",
+          `${sqlUtcTimestampCoalesceAsPktDate(["inst.paid_at", "inst.created_at"])} BETWEEN :startDate AND :endDate`,
           { startDate: startDateStr, endDate: endDateStr },
         )
         .getMany();

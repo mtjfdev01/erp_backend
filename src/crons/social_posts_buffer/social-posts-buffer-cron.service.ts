@@ -1,6 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { Cron } from "@nestjs/schedule";
 import { SocialMediaService } from "../../dms/social_media/social_media.service";
+import { APP_TIMEZONE } from "../../utils/pakistan-time.util";
 
 @Injectable()
 export class SocialPostsBufferCronService {
@@ -13,7 +14,7 @@ export class SocialPostsBufferCronService {
    */
   @Cron("*/30 * * * *", {
     name: "social-posts-buffer-status-sync",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleBufferStatusSync() {
     this.logger.log("Buffer social posts status sync cron started");

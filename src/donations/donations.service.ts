@@ -45,6 +45,7 @@ import {
   normalizeRelationsFilters,
   applyMultiselectFilters,
 } from "../utils/filters/common-filter.util";
+import { todayYmdInPakistan } from "../utils/pakistan-time.util";
 import {
   DateRangeUtil,
   DateRangeOptions,
@@ -3440,10 +3441,16 @@ export class DonationsService {
         } = createDonationDto as CreateDonationDto & Record<string, unknown>;
 
         const auditUserId = this.donationAuditUserId(user);
+        const donationDate =
+          (donationColumns as any)?.date != null &&
+          String((donationColumns as any).date).trim() !== ""
+            ? (donationColumns as any).date
+            : todayYmdInPakistan();
         const donation = this.donationRepository.create({
           ...donationColumns,
           ...geoSnapshot,
           ...utmAttribution,
+          date: donationDate,
           donor_id: donorId,
           campaign_id: campaignId,
           created_by: auditUserId ? ({ id: auditUserId } as any) : null,
@@ -4027,7 +4034,10 @@ export class DonationsService {
         this.applyExcludeInKindDonationsFilter(query);
       }
       // 1) Main entity search/equality/date/range
-      applyCommonFilters(query, filters, entitySearchFields, "donation");
+      // Date range: business `date` OR Asia/Karachi day of created_at (UTC CURRENT_DATE stamp slip)
+      applyCommonFilters(query, filters, entitySearchFields, "donation", {
+        dateFilterMode: "date_or_created_at_pkt",
+      });
       applyHybridFilters(query, hybridFilters, "donation");
 
       // Staff referral link: donation.referred_by, else donor.referred_by (legacy)
@@ -4216,7 +4226,9 @@ export class DonationsService {
       if (excludeInKindDonations === true || excludeInKindDonations === "true") {
         this.applyExcludeInKindDonationsFilter(sumQuery);
       }
-      applyCommonFilters(sumQuery, filters, entitySearchFields, "donation");
+      applyCommonFilters(sumQuery, filters, entitySearchFields, "donation", {
+        dateFilterMode: "date_or_created_at_pkt",
+      });
       applyHybridFilters(sumQuery, hybridFilters, "donation");
       if (referrerFilterAny) {
         sumQuery.andWhere(

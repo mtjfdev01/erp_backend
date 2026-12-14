@@ -1,6 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
 import { TasksService } from "../tasks.service";
+import { APP_TIMEZONE } from "../../utils/pakistan-time.util";
 
 @Injectable()
 export class TasksCronsService {
@@ -8,7 +9,7 @@ export class TasksCronsService {
 
   constructor(private readonly tasksService: TasksService) {}
 
-  @Cron(CronExpression.EVERY_HOUR, { timeZone: "Asia/Karachi" })
+  @Cron(CronExpression.EVERY_HOUR, { timeZone: APP_TIMEZONE })
   async handleDueReminders() {
     try {
       const count = await this.tasksService.processDueReminders();
@@ -23,7 +24,7 @@ export class TasksCronsService {
   }
 
   /** Assignees: "your task will be overdue tomorrow" */
-  @Cron(CronExpression.EVERY_DAY_AT_9AM, { timeZone: "Asia/Karachi" })
+  @Cron(CronExpression.EVERY_DAY_AT_9AM, { timeZone: APP_TIMEZONE })
   async handleOverdueTomorrowReminders() {
     try {
       const count = await this.tasksService.processOverdueTomorrowReminders();
@@ -41,7 +42,7 @@ export class TasksCronsService {
     }
   }
 
-  @Cron(CronExpression.EVERY_HOUR, { timeZone: "Asia/Karachi" })
+  @Cron(CronExpression.EVERY_HOUR, { timeZone: APP_TIMEZONE })
   async handleRecurringTaskCutoff() {
     try {
       const count = await this.tasksService.finalizeRecurringCutoffs();
@@ -55,7 +56,7 @@ export class TasksCronsService {
     }
   }
 
-  @Cron(CronExpression.EVERY_DAY_AT_2AM, { timeZone: "Asia/Karachi" })
+  @Cron(CronExpression.EVERY_DAY_AT_2AM, { timeZone: APP_TIMEZONE })
   async handleOverdueEscalation() {
     try {
       const count = await this.tasksService.overdueEscalation();
@@ -67,7 +68,7 @@ export class TasksCronsService {
     }
   }
 
-  @Cron(CronExpression.EVERY_DAY_AT_2AM, { timeZone: "Asia/Karachi" })
+  @Cron(CronExpression.EVERY_DAY_AT_2AM, { timeZone: APP_TIMEZONE })
   async handleRecurrence() {
     try {
       const count = await this.tasksService.processRecurrence();

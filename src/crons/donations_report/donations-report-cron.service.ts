@@ -1,6 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
 import { DonationsReportService } from "./donations-report.service";
+import { APP_TIMEZONE } from "../../utils/pakistan-time.util";
 
 @Injectable()
 export class DonationsReportCronService {
@@ -16,7 +17,7 @@ export class DonationsReportCronService {
    */
   @Cron("0 3 * * *", {
     name: "donations-daily-report",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleDailyReport() {
     try {
@@ -49,7 +50,7 @@ export class DonationsReportCronService {
    */
   @Cron("0 9 * * 1", {
     name: "donations-weekly-report",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleWeeklyReport() {
     try {
@@ -82,7 +83,7 @@ export class DonationsReportCronService {
    */
   @Cron("0 9 1 * *", {
     name: "donations-monthly-report",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleMonthlyReport() {
     try {

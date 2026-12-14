@@ -23,6 +23,11 @@ import {
   isWebsiteDonationFollowUpStatus,
   resolveDonationFollowUpDate,
 } from "./donation-pending-follow-up.constants";
+import {
+  addDaysYmdInPakistan,
+  sqlDateOrCreatedAtMatchesPktDay,
+  todayYmdInPakistan,
+} from "../utils/pakistan-time.util";
 
 export interface PendingDonationFollowUpOptions {
   /** Donation `date` column (YYYY-MM-DD). Defaults to today in PKT. */
@@ -115,7 +120,10 @@ export class DonationPendingFollowUpService {
         statuses: WEBSITE_DONATION_FOLLOW_UP_STATUSES,
       })
       .andWhere("donation.is_archived = :archived", { archived: false })
-      .andWhere("donation.date = :donationDate", { donationDate })
+      .andWhere(
+        sqlDateOrCreatedAtMatchesPktDay("donation", "donationDate"),
+        { donationDate },
+      )
       .andWhere("donation.amount >= :minAmount", {
         minAmount: MIN_DONATION_FOLLOW_UP_AMOUNT,
       })
@@ -247,9 +255,8 @@ export class DonationPendingFollowUpService {
       "Mark exactly one MOV item: Contacted Donor or Not Contacted Donor.",
     ].join("\n");
 
-    const today = new Date();
-    const dueDate = new Date(today);
-    dueDate.setDate(dueDate.getDate() + 1);
+    const todayPkt = todayYmdInPakistan();
+    const duePkt = addDaysYmdInPakistan(todayPkt, 1);
 
     const dto: CreateTaskDto = {
       title,
@@ -258,8 +265,8 @@ export class DonationPendingFollowUpService {
       priority: TaskPriority.HIGH,
       workflow_type: TaskWorkflowType.STANDARD,
       task_type: TaskType.ONE_TIME,
-      start_date: today.toISOString().slice(0, 10),
-      due_date: dueDate.toISOString().slice(0, 10),
+      start_date: todayPkt,
+      due_date: duePkt,
       project_id: donationPendingTaskProjectId(donation.id),
       project_name: `Donation #${donation.id}`,
       assigned_users: agentIds,

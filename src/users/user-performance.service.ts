@@ -18,6 +18,7 @@ import { DonationBoxDonation } from "../dms/donation_box/donation_box_donation/e
 import { OperationalQuery } from "../dms/operational_queries/entities/operational-query.entity";
 import { OperationalQueryStatus } from "../dms/operational_queries/operational-query.constants";
 import { WorkLog } from "../timesheets/entities/work-log.entity";
+import { sqlPktToday } from "../utils/pakistan-time.util";
 
 const COMPLETED_TASK_STATUSES = [
   TaskStatus.COMPLETED,
@@ -165,7 +166,7 @@ export class UserPerformanceService {
 
     const overdue = await baseQb
       .clone()
-      .andWhere("task.due_date < CURRENT_DATE")
+      .andWhere(`task.due_date < ${sqlPktToday()}`)
       .andWhere("task.status NOT IN (:...statuses)", {
         statuses: TERMINAL_TASK_STATUSES,
       })
@@ -209,7 +210,7 @@ export class UserPerformanceService {
         "pending",
       )
       .addSelect(
-        `SUM(CASE WHEN task.due_date < CURRENT_DATE AND task.status NOT IN ('${TERMINAL_TASK_STATUSES.join("','")}') THEN 1 ELSE 0 END)`,
+        `SUM(CASE WHEN task.due_date < ${sqlPktToday()} AND task.status NOT IN ('${TERMINAL_TASK_STATUSES.join("','")}') THEN 1 ELSE 0 END)`,
         "overdue",
       )
       .where(

@@ -6,6 +6,7 @@ import { CeoNote, CeoNoteStatus, CeoNoteCategory } from "./entities/ceo-note.ent
 import { User } from "../users/user.entity";
 import { NotificationsService } from "../notifications/notifications.service";
 import { NotificationType } from "../notifications/entities/notification.entity";
+import { APP_TIMEZONE } from "../utils/pakistan-time.util";
 
 @Injectable()
 export class CeoNoteCronService {
@@ -25,7 +26,7 @@ export class CeoNoteCronService {
    */
   @Cron("0 8 * * *", {
     name: "ceo-note-overdue-check",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async checkOverdueNotes() {
     try {
@@ -85,7 +86,7 @@ export class CeoNoteCronService {
    */
   @Cron("0 9 * * *", {
     name: "ceo-note-due-reminder",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async checkUpcomingDueDates() {
     try {
@@ -149,7 +150,7 @@ export class CeoNoteCronService {
    */
   @Cron("0 10 * * *", {
     name: "ceo-note-waiting-response-reminder",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async checkWaitingResponses() {
     try {

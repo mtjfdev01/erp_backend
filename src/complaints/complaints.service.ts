@@ -35,6 +35,7 @@ import { StatusTransitionDto } from "./dto/status-transition.dto";
 import { User, UserRole, Department } from "../users/user.entity";
 import { EmailService } from "../email/email.service";
 import { applyCommonFilters } from "../utils/filters/common-filter.util";
+import { sqlPktToday } from "../utils/pakistan-time.util";
 import { PermissionsService } from "../permissions/permissions.service";
 import { DataScopeService } from "../permissions/data-scope/data-scope.service";
 import { NotificationsService } from "../notifications/notifications.service";
@@ -1473,7 +1474,7 @@ export class ComplaintsService {
 
       const overdueComplaints = await qb
         .clone()
-        .andWhere("complaint.due_date < CURRENT_DATE")
+        .andWhere(`complaint.due_date < ${sqlPktToday()}`)
         .andWhere("complaint.status NOT IN (:...completedStatuses)", {
           completedStatuses: [
             ComplaintStatus.COMPLETED,
@@ -3500,7 +3501,7 @@ export class ComplaintsService {
       const qb: SelectQueryBuilder<Complaint> = this.complaintRepo
         .createQueryBuilder("complaint")
         .where("complaint.due_date IS NOT NULL")
-        .andWhere("complaint.due_date < CURRENT_DATE")
+        .andWhere(`complaint.due_date < ${sqlPktToday()}`)
         .andWhere("complaint.overdue_email_sent = :sent", { sent: false })
         .andWhere(`task.status NOT IN (:...statuses)`, {
           statuses: [

@@ -1,17 +1,15 @@
-export const TASK_REMINDER_TIMEZONE = "Asia/Karachi";
+import { APP_TIMEZONE, formatYmdInPakistan } from "../../utils/pakistan-time.util";
+
+/** @deprecated Prefer APP_TIMEZONE */
+export const TASK_REMINDER_TIMEZONE = APP_TIMEZONE;
 
 export function formatDateOnlyPkt(d: Date): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: TASK_REMINDER_TIMEZONE,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(d);
+  return formatYmdInPakistan(d);
 }
 
 export function getPktHour(d: Date = new Date()): number {
   const hour = new Intl.DateTimeFormat("en-GB", {
-    timeZone: TASK_REMINDER_TIMEZONE,
+    timeZone: APP_TIMEZONE,
     hour: "2-digit",
     hour12: false,
   }).format(d);

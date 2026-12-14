@@ -1,6 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
 import { GoldSilverPriceService } from "./gold_silver_price.service";
+import { APP_TIMEZONE } from "../../utils/pakistan-time.util";
 
 @Injectable()
 export class GoldSilverPriceCronService {
@@ -17,7 +18,7 @@ export class GoldSilverPriceCronService {
    */
   @Cron(CronExpression.EVERY_DAY_AT_9AM, {
     name: "fetch-daily-gold-silver-prices",
-    timeZone: "Asia/Karachi", // Adjust to your timezone
+    timeZone: APP_TIMEZONE, // Adjust to your timezone
   })
   async handleDailyPriceUpdate() {
     try {
