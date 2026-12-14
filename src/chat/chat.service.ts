@@ -4,6 +4,7 @@ import {
   OnModuleInit,
   BadRequestException,
   ForbiddenException,
+  InternalServerErrorException,
   NotFoundException,
   Inject,
   forwardRef,
@@ -37,7 +38,8 @@ export class ChatService implements OnModuleInit {
     try {
       const rawUsers = await this.messageRepo.manager.query(
         `SELECT u.id, u.name, u.email, u.role, u.status, u.department_id,
-                COALESCE(p.avatar_url, to_jsonb(u)->>'avatar_url') AS avatar_url
+                COALESCE(p.avatar_url, to_jsonb(u)->>'avatar_url') AS avatar_url,
+                p.updated_at AS avatar_updated_at
          FROM users u
          LEFT JOIN chat_user_profiles p ON p.user_id = u.id::text
          ORDER BY u.id ASC`
@@ -58,6 +60,7 @@ export class ChatService implements OnModuleInit {
           department_id: u.department_id || 'general',
           status: u.status || 'offline',
           avatar_url: u.avatar_url || null,
+          avatar_updated_at: u.avatar_updated_at || null,
           isActive: true,
         };
       });
@@ -778,7 +781,10 @@ export class ChatService implements OnModuleInit {
   }
 
   // ADDED: Update user profile picture (avatar_url) in PostgreSQL & broadcast in real time
-  async updateUserAvatar(userId: string, avatarUrl: string | null): Promise<{ userId: string; avatarUrl: string | null }> {
+  async updateUserAvatar(
+    userId: string,
+    avatarUrl: string | null,
+  ): Promise<{ userId: string; avatarUrl: string | null; updatedAt: string }> {
     if (!userId || userId === '-1') {
       throw new ForbiddenException('Authentication is required');
     }
@@ -788,17 +794,26 @@ export class ChatService implements OnModuleInit {
     }
 
     // UPDATED: Persist avatar in chat_user_profiles (works even when "users" is a view/foreign table)
-    await this.messageRepo.manager.query(
+    const rows = await this.messageRepo.manager.query(
       `INSERT INTO chat_user_profiles (user_id, avatar_url, updated_at)
        VALUES ($1, $2, NOW())
        ON CONFLICT (user_id) DO UPDATE
          SET avatar_url = EXCLUDED.avatar_url,
-             updated_at = NOW()`,
+             updated_at = NOW()
+       RETURNING updated_at`,
       [String(userId), cleanUrl]
     );
 
-    this.chatGateway.broadcastUserAvatarUpdated(String(userId), cleanUrl);
-    return { userId: String(userId), avatarUrl: cleanUrl };
+    const updatedAtValue = rows?.[0]?.updated_at;
+    if (!updatedAtValue) {
+      throw new InternalServerErrorException('The profile picture was not persisted.');
+    }
+    const updatedAt = updatedAtValue instanceof Date
+      ? updatedAtValue.toISOString()
+      : new Date(updatedAtValue).toISOString();
+
+    this.chatGateway.broadcastUserAvatarUpdated(String(userId), cleanUrl, updatedAt);
+    return { userId: String(userId), avatarUrl: cleanUrl, updatedAt };
   }
 
   async deleteMessage(
