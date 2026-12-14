@@ -41,6 +41,7 @@ export class ChatSessionController {
   @HttpCode(HttpStatus.OK)
   async login(
     @Body() body: ChatLoginBody,
+    @Req() request: Request,
     @Res({ passthrough: true }) response: Response,
   ) {
     const user = await this.authService.validateUser(body.email, body.password);
@@ -56,7 +57,7 @@ export class ChatSessionController {
       { expiresIn: rememberMe ? '365d' : '24h' },
     );
 
-    response.cookie('jwt', token, this.getJwtCookieOptions(rememberMe));
+    response.cookie('jwt', token, this.getJwtCookieOptions(rememberMe, request));
     return {
       message: 'Login successful',
       user: result.user,
@@ -68,6 +69,7 @@ export class ChatSessionController {
   @HttpCode(HttpStatus.OK)
   async handoff(
     @Body() body: { token?: string },
+    @Req() request: Request,
     @Res({ passthrough: true }) response: Response,
   ) {
     const token = String(body?.token || '').trim();
@@ -77,7 +79,7 @@ export class ChatSessionController {
 
     const user = await this.authService.validateToken(token);
     const result = await this.authService.login(user);
-    response.cookie('jwt', result.token, this.getJwtCookieOptions());
+    response.cookie('jwt', result.token, this.getJwtCookieOptions(false, request));
 
     return {
       success: true,
@@ -89,8 +91,11 @@ export class ChatSessionController {
 
   @Post('logout')
   @HttpCode(HttpStatus.OK)
-  logout(@Res({ passthrough: true }) response: Response) {
-    const cookieOptions = this.getJwtCookieOptions();
+  logout(
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const cookieOptions = this.getJwtCookieOptions(false, request);
     delete cookieOptions.maxAge;
     response.clearCookie('jwt', cookieOptions);
     return { message: 'Logged out successfully' };
@@ -110,13 +115,21 @@ export class ChatSessionController {
     };
   }
 
-  private getJwtCookieOptions(rememberMe = false): CookieOptions {
+  private getJwtCookieOptions(
+    rememberMe = false,
+    request?: Request,
+  ): CookieOptions {
+    const forwardedProto = request?.headers['x-forwarded-proto'];
+    const requestIsSecure =
+      request?.secure ||
+      (typeof forwardedProto === 'string' &&
+        forwardedProto.split(',')[0].trim().toLowerCase() === 'https');
+    const secure = process.env.NODE_ENV === 'production' || requestIsSecure;
+
     return {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: (process.env.NODE_ENV === 'production' ? 'none' : 'lax') as
-        | 'none'
-        | 'lax',
+      secure,
+      sameSite: (secure ? 'none' : 'lax') as 'none' | 'lax',
       maxAge: (rememberMe ? 365 : 1) * 24 * 60 * 60 * 1000,
       path: '/',
     };

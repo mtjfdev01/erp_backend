@@ -11,6 +11,7 @@ import {
   Req,
   HttpStatus,
   UseGuards,
+  ForbiddenException,
 } from '@nestjs/common';
 import { Response } from 'express';
 import { ChatService } from './chat.service';
@@ -280,7 +281,10 @@ export class ChatController {
   ) {
     try {
       const user = req?.user;
-      const userId = dto.userId || (user?.id ? String(user.id) : '5');
+      const userId = user?.id ? String(user.id) : '';
+      if (!userId || userId === '-1') {
+        throw new ForbiddenException('Authentication is required');
+      }
       const result = await this.chatService.reactToMessage(id, dto.emoji, userId);
       return res.status(HttpStatus.OK).json({
         success: true,
