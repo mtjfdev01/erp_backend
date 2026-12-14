@@ -22,10 +22,7 @@ export class WorkLog extends BaseEntity {
   @Column({ type: "int", nullable: true })
   task_id: number | null;
 
-  /**
-   * Free-text description of the work.
-   * Required when task_id is null; optional note when a task is linked.
-   */
+  /** Free-text description of the work. */
   @Column({ type: "text", nullable: true })
   description: string | null;
 

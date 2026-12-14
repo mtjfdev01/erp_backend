@@ -5,6 +5,7 @@ import { DonationAttachment } from "./donation-attachment.entity";
 import { Organization } from "../../dms/organizations/entities/organization.entity";
 import { CsrPoc } from "../../dms/organizations/entities/csr-poc.entity";
 import { User } from "../../users/user.entity";
+import { SQL_APP_TODAY } from "../../utils/pakistan-time.util";
 
 //nullabe true to all column
 @Entity("donations")
@@ -84,8 +85,12 @@ export class Donation extends BaseEntity {
 
   @Column({ type: "int", nullable: true, default: null })
   paid_amount: number;
-  //default current date and time
-  @Column({ type: "date", default: () => "CURRENT_DATE", nullable: true })
+  // Business calendar day in APP_TIMEZONE (not DB UTC CURRENT_DATE)
+  @Column({
+    type: "date",
+    default: () => SQL_APP_TODAY,
+    nullable: true,
+  })
   date: Date;
 
   //  currency

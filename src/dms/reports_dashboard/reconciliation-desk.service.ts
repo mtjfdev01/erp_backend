@@ -279,20 +279,42 @@ export class ReconciliationDeskService {
           SELECT COUNT(*)::int FROM donations
           WHERE is_archived = false
             AND LOWER(COALESCE(reconciled_status, '')) = 'rejected'
-            AND COALESCE(reconciled_at::date, date, created_at::date) >= $1::date
-            AND COALESCE(reconciled_at::date, date, created_at::date) <= $2::date
+            AND COALESCE(
+              (reconciled_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date,
+              date,
+              (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+            ) >= $1::date
+            AND COALESCE(
+              (reconciled_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date,
+              date,
+              (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+            ) <= $2::date
         ) + (
           SELECT COUNT(*)::int FROM donation_box_donations
           WHERE is_archived = false
             AND LOWER(COALESCE(reconciled_status, '')) = 'rejected'
-            AND COALESCE(reconciled_at::date, collection_date, created_at::date) >= $1::date
-            AND COALESCE(reconciled_at::date, collection_date, created_at::date) <= $2::date
+            AND COALESCE(
+              (reconciled_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date,
+              collection_date,
+              (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+            ) >= $1::date
+            AND COALESCE(
+              (reconciled_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date,
+              collection_date,
+              (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+            ) <= $2::date
         ) + (
           SELECT COUNT(*)::int FROM recurring_donations
           WHERE is_archived = false
             AND LOWER(COALESCE(reconciled_status, '')) = 'rejected'
-            AND COALESCE(reconciled_at::date, created_at::date) >= $1::date
-            AND COALESCE(reconciled_at::date, created_at::date) <= $2::date
+            AND COALESCE(
+              (reconciled_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date,
+              (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+            ) >= $1::date
+            AND COALESCE(
+              (reconciled_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date,
+              (created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi')::date
+            ) <= $2::date
         ) AS cnt
       `,
       [bounds.start, bounds.end],

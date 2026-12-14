@@ -10,6 +10,7 @@ import { ProjectCommandSheet } from "./entities/project-command-sheet.entity";
 import { Visitor } from "./entities/visitor.entity";
 import { Call } from "./entities/call.entity";
 import { WhatsAppMessage } from "./entities/whatsapp.entity";
+import { sqlPktToday } from "../utils/pakistan-time.util";
 
 export type ReportType =
   | "daily_dashboard"
@@ -91,7 +92,7 @@ export class CeoNoteReportService {
 
     const overdueFollowUps = await this.ceoNoteRepository
       .createQueryBuilder("note")
-      .where("note.due_date < CURRENT_DATE")
+      .where(`note.due_date < ${sqlPktToday()}`)
       .andWhere("note.status NOT IN (:...statuses)", {
         statuses: [CeoNoteStatus.COMPLETED, CeoNoteStatus.CLOSED, CeoNoteStatus.CANCELLED, CeoNoteStatus.APPROVED],
       })

@@ -21,6 +21,7 @@ import { ProjectCommandSheet } from "./project-command-sheet.entity";
 import { Visitor } from "./visitor.entity";
 import { Call } from "./call.entity";
 import { WhatsAppMessage } from "./whatsapp.entity";
+import { SQL_APP_TODAY } from "../../utils/pakistan-time.util";
 
 export enum CeoNoteCategory {
   TOP_PRIORITY = "top_priority",
@@ -59,7 +60,11 @@ export class CeoNote {
   @PrimaryGeneratedColumn("increment")
   id: number;
 
-  @Column({ type: "date", nullable: false, default: () => "CURRENT_DATE" })
+  @Column({
+    type: "date",
+    nullable: false,
+    default: () => SQL_APP_TODAY,
+  })
   date: Date;
 
   @Column({

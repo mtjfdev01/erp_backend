@@ -63,6 +63,7 @@ import {
   getPktHour,
   isReminderSlotInPast,
 } from "./utils/task-reminder-pkt.util";
+import { sqlPktToday } from "../utils/pakistan-time.util";
 import {
   LOOKUP_PROFILES,
   listEntityLookup,
@@ -3366,7 +3367,7 @@ export class TasksService implements OnModuleInit {
 
       const overdueTasks = await qb
         .clone()
-        .andWhere("task.due_date < CURRENT_DATE")
+        .andWhere(`task.due_date < ${sqlPktToday()}`)
         .andWhere("task.status NOT IN (:...completedStatuses)", {
           completedStatuses: [
             TaskStatus.COMPLETED,
@@ -6382,7 +6383,7 @@ export class TasksService implements OnModuleInit {
       const tasks = await this.taskRepo
         .createQueryBuilder("task")
         .where("task.due_date IS NOT NULL")
-        .andWhere("task.due_date < CURRENT_DATE")
+        .andWhere(`task.due_date < ${sqlPktToday()}`)
         .andWhere(`task.status NOT IN (:...statuses)`, {
           statuses: [
             TaskStatus.COMPLETED,

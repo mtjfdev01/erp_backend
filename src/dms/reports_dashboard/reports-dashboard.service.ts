@@ -1,5 +1,22 @@
 import { Injectable } from "@nestjs/common";
 import { DataSource } from "typeorm";
+import {
+  APP_TIMEZONE,
+  formatYmdInPakistan,
+  todayYmdInPakistan,
+} from "../../utils/pakistan-time.util";
+
+function getPktYmdParts(date = new Date()) {
+  const ymd = formatYmdInPakistan(date);
+  const [year, month, day] = ymd.split("-").map(Number);
+  return { year, month, day };
+}
+
+function formatCalendarYmd(year: number, month: number, day: number) {
+  const m = String(month).padStart(2, "0");
+  const d = String(day).padStart(2, "0");
+  return `${year}-${m}-${d}`;
+}
 
 export interface ReportsDashboardQuery {
   period?: string; // 'this_month' | 'last_month' | 'this_quarter' | 'this_year' | 'custom'
@@ -136,10 +153,9 @@ export class ReportsDashboardService {
     const period = query.period || "this_month";
     const fundType = query.fund_type || "all";
 
-    // 1. Resolve Period Dates
-    const now = new Date();
-    const currentYear = now.getFullYear();
-    const currentMonth = now.getMonth();
+    // 1. Resolve Period Dates in Asia/Karachi (not server UTC / toISOString)
+    const { year: currentYear, month: currentMonth } = getPktYmdParts();
+    const todayPkt = todayYmdInPakistan();
 
     let startDateStr = "";
     let endDateStr = "";
@@ -147,36 +163,40 @@ export class ReportsDashboardService {
 
     switch (period) {
       case "last_month": {
-        const lastMonthDate = new Date(currentYear, currentMonth - 1, 1);
-        const lastMonthEnd = new Date(currentYear, currentMonth, 0);
-        startDateStr = lastMonthDate.toISOString().slice(0, 10);
-        endDateStr = lastMonthEnd.toISOString().slice(0, 10);
+        const cursor = new Date(Date.UTC(currentYear, currentMonth - 1, 1, 12, 0, 0));
+        cursor.setUTCMonth(cursor.getUTCMonth() - 1);
+        const prevY = cursor.getUTCFullYear();
+        const prevM = cursor.getUTCMonth() + 1;
+        const lastDay = new Date(Date.UTC(prevY, prevM, 0)).getUTCDate();
+        startDateStr = formatCalendarYmd(prevY, prevM, 1);
+        endDateStr = formatCalendarYmd(prevY, prevM, lastDay);
         periodLabel = "Last month";
         break;
       }
       case "this_quarter": {
-        const quarterStartMonth = Math.floor(currentMonth / 3) * 3;
-        startDateStr = new Date(currentYear, quarterStartMonth, 1).toISOString().slice(0, 10);
-        endDateStr = now.toISOString().slice(0, 10);
+        const quarterStartMonth = Math.floor((currentMonth - 1) / 3) * 3 + 1;
+        startDateStr = formatCalendarYmd(currentYear, quarterStartMonth, 1);
+        endDateStr = todayPkt;
         periodLabel = "This quarter";
         break;
       }
       case "this_year": {
-        startDateStr = new Date(currentYear, 0, 1).toISOString().slice(0, 10);
-        endDateStr = now.toISOString().slice(0, 10);
+        startDateStr = formatCalendarYmd(currentYear, 1, 1);
+        endDateStr = todayPkt;
         periodLabel = "This year";
         break;
       }
       case "custom": {
-        startDateStr = query.start_date || new Date(currentYear, currentMonth, 1).toISOString().slice(0, 10);
-        endDateStr = query.end_date || now.toISOString().slice(0, 10);
+        startDateStr =
+          query.start_date || formatCalendarYmd(currentYear, currentMonth, 1);
+        endDateStr = query.end_date || todayPkt;
         periodLabel = "Custom range";
         break;
       }
       case "this_month":
       default: {
-        startDateStr = new Date(currentYear, currentMonth, 1).toISOString().slice(0, 10);
-        endDateStr = now.toISOString().slice(0, 10);
+        startDateStr = formatCalendarYmd(currentYear, currentMonth, 1);
+        endDateStr = todayPkt;
         periodLabel = "This month";
         break;
       }
@@ -381,13 +401,16 @@ export class ReportsDashboardService {
       },
     ];
 
-    // Meta footer
+    // Meta footer (APP_TIMEZONE wall clock)
+    const now = new Date();
     const dateFormatted = now.toLocaleDateString("en-GB", {
+      timeZone: APP_TIMEZONE,
       day: "2-digit",
       month: "short",
       year: "numeric",
     });
     const timeFormatted = now.toLocaleTimeString("en-US", {
+      timeZone: APP_TIMEZONE,
       hour: "numeric",
       minute: "2-digit",
       hour12: true,

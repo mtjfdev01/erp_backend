@@ -1,3 +1,8 @@
+import {
+  APP_TIMEZONE,
+  formatYmdInPakistan,
+} from "../utils/pakistan-time.util";
+
 /** Task.project_id prefix — one follow-up task per donation. */
 export const DONATION_PENDING_TASK_PROJECT_PREFIX = "donation-pending:";
 
@@ -46,14 +51,15 @@ export function isWebsiteDonationFollowUpStatus(
   );
 }
 
-const PKT_TIMEZONE = "Asia/Karachi";
+/** @deprecated Prefer APP_TIMEZONE */
+export const PKT_TIMEZONE = APP_TIMEZONE;
 
-/** Today as YYYY-MM-DD in Pakistan time. */
+/** Today as YYYY-MM-DD in APP_TIMEZONE. */
 export function getPktDateString(reference = new Date()): string {
-  return reference.toLocaleDateString("en-CA", { timeZone: PKT_TIMEZONE });
+  return formatYmdInPakistan(reference);
 }
 
-/** Parse optional YYYY-MM-DD; defaults to today (PKT). */
+/** Parse optional YYYY-MM-DD; defaults to today (APP_TIMEZONE). */
 export function resolveDonationFollowUpDate(input?: string): string {
   const trimmed = String(input || "").trim();
   if (!trimmed) {

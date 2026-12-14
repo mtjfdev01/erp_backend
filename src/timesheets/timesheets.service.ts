@@ -9,9 +9,9 @@ import { Repository, SelectQueryBuilder } from "typeorm";
 import { WorkLog } from "./entities/work-log.entity";
 import { CreateWorkLogDto } from "./dto/create-work-log.dto";
 import { UpdateWorkLogDto } from "./dto/update-work-log.dto";
-import { Task } from "../tasks/entities/task.entity";
 import { DataScopeService } from "../permissions/data-scope/data-scope.service";
 import { ResolvedDataScope } from "../permissions/data-scope/data-scope.types";
+import { sqlUtcTimestampAsPktDate } from "../utils/pakistan-time.util";
 
 type TimesheetActor = {
   id: number;
@@ -24,8 +24,6 @@ export class TimesheetsService {
   constructor(
     @InjectRepository(WorkLog)
     private readonly workLogRepo: Repository<WorkLog>,
-    @InjectRepository(Task)
-    private readonly taskRepo: Repository<Task>,
     private readonly dataScopeService: DataScopeService,
   ) {}
 
@@ -35,6 +33,32 @@ export class TimesheetsService {
       throw new BadRequestException("ended_at must be after started_at");
     }
     return Math.round(ms / 1000);
+  }
+
+  /**
+   * Filter work logs by business calendar day(s) in APP_TIMEZONE
+   * (not server-local Date midnight / UTC DATE()).
+   */
+  private applyStartedAtDateRange(
+    qb: SelectQueryBuilder<WorkLog>,
+    startDate?: string | null,
+    endDate?: string | null,
+  ): void {
+    const pktDay = sqlUtcTimestampAsPktDate("log.started_at");
+    const start = startDate ? String(startDate).trim() : "";
+    const end = endDate ? String(endDate).trim() : "";
+    if (start && /^\d{4}-\d{2}-\d{2}$/.test(start)) {
+      qb.andWhere(`${pktDay} >= :tsStartYmd`, { tsStartYmd: start });
+    } else if (start) {
+      qb.andWhere("log.started_at >= :startDate", {
+        startDate: new Date(start),
+      });
+    }
+    if (end && /^\d{4}-\d{2}-\d{2}$/.test(end)) {
+      qb.andWhere(`${pktDay} <= :tsEndYmd`, { tsEndYmd: end });
+    } else if (end) {
+      qb.andWhere("log.started_at <= :endDate", { endDate: new Date(end) });
+    }
   }
 
   private assertOwned(log: WorkLog, userId: number): void {
@@ -107,37 +131,17 @@ export class TimesheetsService {
 
   private normalizeDescription(
     description: string | null | undefined,
-    taskId: number | null | undefined,
-  ): string | null {
+  ): string {
     const trimmed =
       description == null ? "" : String(description).trim();
-    if (!taskId && !trimmed) {
-      throw new BadRequestException(
-        "Description is required when no task is selected",
-      );
+    if (!trimmed) {
+      throw new BadRequestException("Description is required");
     }
-    return trimmed || null;
-  }
-
-  private async assertTaskExists(taskId: number | null | undefined): Promise<void> {
-    if (taskId == null) return;
-    const task = await this.taskRepo.findOne({
-      where: { id: taskId },
-      select: ["id"],
-    });
-    if (!task) {
-      throw new NotFoundException(`Task ${taskId} not found`);
-    }
+    return trimmed;
   }
 
   async create(dto: CreateWorkLogDto, userId: number): Promise<WorkLog> {
     if (!userId) throw new BadRequestException("Authenticated user required");
-
-    const taskId =
-      dto.task_id === undefined || dto.task_id === null
-        ? null
-        : Number(dto.task_id);
-    await this.assertTaskExists(taskId);
 
     const startedAt = new Date(dto.started_at);
     const endedAt = new Date(dto.ended_at);
@@ -145,12 +149,12 @@ export class TimesheetsService {
       throw new BadRequestException("Invalid started_at or ended_at");
     }
 
-    const description = this.normalizeDescription(dto.description, taskId);
+    const description = this.normalizeDescription(dto.description);
     const duration_seconds = this.computeDurationSeconds(startedAt, endedAt);
 
     const row = this.workLogRepo.create({
       user_id: userId,
-      task_id: taskId,
+      task_id: null,
       description,
       started_at: startedAt,
       ended_at: endedAt,
@@ -173,23 +177,10 @@ export class TimesheetsService {
     if (!log) throw new NotFoundException(`Work log ${id} not found`);
     this.assertOwned(log, userId);
 
-    const nextTaskId =
-      dto.task_id !== undefined
-        ? dto.task_id == null
-          ? null
-          : Number(dto.task_id)
-        : log.task_id;
-    if (dto.task_id !== undefined) {
-      await this.assertTaskExists(nextTaskId);
-      log.task_id = nextTaskId;
-    }
-
     if (dto.description !== undefined) {
-      log.description = this.normalizeDescription(dto.description, nextTaskId);
-    } else if (!nextTaskId && !log.description) {
-      throw new BadRequestException(
-        "Description is required when no task is selected",
-      );
+      log.description = this.normalizeDescription(dto.description);
+    } else if (!log.description) {
+      throw new BadRequestException("Description is required");
     }
 
     if (dto.started_at) {
@@ -273,20 +264,7 @@ export class TimesheetsService {
       .where("log.is_archived = false");
 
     this.applyScopeToLogsQuery(qb, scope);
-
-    if (params.startDate) {
-      qb.andWhere("log.started_at >= :startDate", {
-        startDate: new Date(params.startDate),
-      });
-    }
-    if (params.endDate) {
-      // Inclusive end-of-day if date-only
-      const end = new Date(params.endDate);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(String(params.endDate))) {
-        end.setHours(23, 59, 59, 999);
-      }
-      qb.andWhere("log.started_at <= :endDate", { endDate: end });
-    }
+    this.applyStartedAtDateRange(qb, params.startDate, params.endDate);
     if (params.taskId) {
       qb.andWhere("log.task_id = :taskId", { taskId: params.taskId });
     }
@@ -318,16 +296,6 @@ export class TimesheetsService {
         entry_count: total,
       },
     };
-  }
-
-  private inclusiveEndDate(endDate?: string): Date | null {
-    if (!endDate) return null;
-    const end = new Date(endDate);
-    if (Number.isNaN(end.getTime())) return null;
-    if (/^\d{4}-\d{2}-\d{2}$/.test(String(endDate))) {
-      end.setHours(23, 59, 59, 999);
-    }
-    return end;
   }
 
   private formatUserName(user?: {
@@ -434,16 +402,7 @@ export class TimesheetsService {
       .where("log.is_archived = false");
 
     this.applyScopeToLogsQuery(qb, scope);
-
-    if (params.startDate) {
-      qb.andWhere("log.started_at >= :startDate", {
-        startDate: new Date(params.startDate),
-      });
-    }
-    const end = this.inclusiveEndDate(params.endDate);
-    if (end) {
-      qb.andWhere("log.started_at <= :endDate", { endDate: end });
-    }
+    this.applyStartedAtDateRange(qb, params.startDate, params.endDate);
 
     const search = String(params.search || "").trim();
     if (search) {
@@ -482,15 +441,7 @@ export class TimesheetsService {
       .where("log.is_archived = false");
 
     this.applyScopeToLogsQuery(byQb, scope);
-
-    if (params.startDate) {
-      byQb.andWhere("log.started_at >= :startDate", {
-        startDate: new Date(params.startDate),
-      });
-    }
-    if (end) {
-      byQb.andWhere("log.started_at <= :endDate", { endDate: end });
-    }
+    this.applyStartedAtDateRange(byQb, params.startDate, params.endDate);
     if (search) {
       byQb.andWhere(
         `(LOWER(COALESCE(log.description, '')) LIKE :q
@@ -581,33 +532,26 @@ export class TimesheetsService {
       throw new BadRequestException("startDate and endDate are required");
     }
 
-    const end = new Date(params.endDate);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(String(params.endDate))) {
-      end.setHours(23, 59, 59, 999);
-    }
-
     const scope = await this.resolveTimesheetScope({
       actor: params.actor,
       teamFilter: params.teamFilter ?? "me",
       teamFilterUserId: params.teamFilterUserId,
     });
 
+    const workDateExpr = sqlUtcTimestampAsPktDate("log.started_at");
     const qb = this.workLogRepo
       .createQueryBuilder("log")
-      .select("DATE(log.started_at)", "work_date")
+      .select(workDateExpr, "work_date")
       .addSelect("COUNT(log.id)", "entry_count")
       .addSelect("COALESCE(SUM(log.duration_seconds), 0)", "duration_seconds")
-      .where("log.is_archived = false")
-      .andWhere("log.started_at >= :startDate", {
-        startDate: new Date(params.startDate),
-      })
-      .andWhere("log.started_at <= :endDate", { endDate: end });
+      .where("log.is_archived = false");
 
     this.applyScopeToLogsQuery(qb, scope);
+    this.applyStartedAtDateRange(qb, params.startDate, params.endDate);
 
     const rows = await qb
-      .groupBy("DATE(log.started_at)")
-      .orderBy("DATE(log.started_at)", "ASC")
+      .groupBy(workDateExpr)
+      .orderBy(workDateExpr, "ASC")
       .getRawMany<{
         work_date: string;
         entry_count: string;

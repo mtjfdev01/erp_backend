@@ -1,4 +1,5 @@
 import { SelectQueryBuilder } from "typeorm";
+import { sqlUtcTimestampAsPktDate } from "../pakistan-time.util";
 
 export interface FilterPayload {
   search?: string;
@@ -7,6 +8,25 @@ export interface FilterPayload {
   start_date?: string;
   end_date?: string;
   [key: string]: any; // Allow any additional fields
+}
+
+/**
+ * How start_date / end_date / date filters are applied.
+ * - date_column: `${alias}.date` (DATE / calendar column) — default
+ * - created_at_pkt: Asia/Karachi calendar day of UTC `created_at` (received/created time)
+ * - date_or_created_at_pkt: match either business `date` or PKT `created_at` day
+ */
+export type DateFilterMode =
+  | "date_column"
+  | "created_at_pkt"
+  | "date_or_created_at_pkt";
+
+export interface CommonFilterOptions {
+  dateFilterMode?: DateFilterMode;
+  /** Override date column (default `${alias}.date`) */
+  dateColumn?: string;
+  /** Override timestamp column for PKT mode (default `${alias}.created_at`) */
+  timestampColumn?: string;
 }
 
 export interface RangeFilter {
@@ -53,12 +73,14 @@ export interface RelationsFilterConfig {
  * @param filters - Filter payload object
  * @param searchFields - Array of entity fields to search in
  * @param entityAlias - The alias of the main entity (default: 'entity')
+ * @param options - Date filter mode (PKT vs plain date column)
  */
 export function applyCommonFilters(
   queryBuilder: SelectQueryBuilder<any>,
   filters: FilterPayload,
   searchFields: string[],
   entityAlias: string = "entity",
+  options: CommonFilterOptions = {},
 ): void {
   if (!filters || Object.keys(filters).length === 0) {
     return;
@@ -82,7 +104,7 @@ export function applyCommonFilters(
   });
 
   // Apply date filtering
-  applyDateFilter(queryBuilder, filters, entityAlias);
+  applyDateFilter(queryBuilder, filters, entityAlias, options);
 
   // Apply range filters if provided
   if (filters.range_filters && Array.isArray(filters.range_filters)) {
@@ -249,37 +271,102 @@ export function normalizeRelationsFilters(
 }
 
 /**
+ * Builds SQL expression used for start_date / end_date / date filters.
+ */
+function resolveDateFilterExpr(
+  entityAlias: string,
+  options: CommonFilterOptions,
+): string {
+  const dateCol =
+    options.dateColumn?.trim() || `${entityAlias}.date`;
+  const tsCol =
+    options.timestampColumn?.trim() || `${entityAlias}.created_at`;
+  const mode = options.dateFilterMode || "date_column";
+
+  if (mode === "created_at_pkt") {
+    return sqlUtcTimestampAsPktDate(tsCol);
+  }
+  if (mode === "date_or_created_at_pkt") {
+    // Match business DATE or Pakistan calendar day of created_at (covers UTC CURRENT_DATE stamp slip).
+    return `COALESCE(${dateCol}, ${sqlUtcTimestampAsPktDate(tsCol)})`;
+  }
+  return dateCol;
+}
+
+/**
  * Applies date filtering logic
  */
 function applyDateFilter(
   queryBuilder: SelectQueryBuilder<any>,
   filters: FilterPayload,
   entityAlias: string,
+  options: CommonFilterOptions = {},
 ): void {
-  const dateField = `${entityAlias}.date`;
+  const dateExpr = resolveDateFilterExpr(entityAlias, options);
+  const mode = options.dateFilterMode || "date_column";
+
+  // OR mode: include row if either business date or PKT created_at falls in range
+  // (fixes online donations stamped with UTC CURRENT_DATE while created_at is in-range PKT).
+  if (mode === "date_or_created_at_pkt") {
+    const dateCol =
+      options.dateColumn?.trim() || `${entityAlias}.date`;
+    const tsCol =
+      options.timestampColumn?.trim() || `${entityAlias}.created_at`;
+    const pktCreated = sqlUtcTimestampAsPktDate(tsCol);
+
+    if (filters.start_date && filters.end_date) {
+      queryBuilder.andWhere(
+        `(${dateCol} BETWEEN :startDate AND :endDate OR ${pktCreated} BETWEEN :startDate AND :endDate)`,
+        { startDate: filters.start_date, endDate: filters.end_date },
+      );
+      return;
+    }
+    if (filters.start_date && !filters.end_date) {
+      queryBuilder.andWhere(
+        `(${dateCol} >= :startDate OR ${pktCreated} >= :startDate)`,
+        { startDate: filters.start_date },
+      );
+      return;
+    }
+    if (filters.end_date && !filters.start_date) {
+      queryBuilder.andWhere(
+        `(${dateCol} <= :endDate OR ${pktCreated} <= :endDate)`,
+        { endDate: filters.end_date },
+      );
+      return;
+    }
+    if (filters.date) {
+      queryBuilder.andWhere(
+        `(${dateCol} = :exactDate OR ${pktCreated} = :exactDate)`,
+        { exactDate: filters.date },
+      );
+      return;
+    }
+    return;
+  }
 
   // If both start_date and end_date are provided
   if (filters.start_date && filters.end_date) {
-    queryBuilder.andWhere(`${dateField} BETWEEN :startDate AND :endDate`, {
+    queryBuilder.andWhere(`${dateExpr} BETWEEN :startDate AND :endDate`, {
       startDate: filters.start_date,
       endDate: filters.end_date,
     });
   }
   // If only start_date is provided
   else if (filters.start_date && !filters.end_date) {
-    queryBuilder.andWhere(`${dateField} >= :startDate`, {
+    queryBuilder.andWhere(`${dateExpr} >= :startDate`, {
       startDate: filters.start_date,
     });
   }
   // If only end_date is provided
   else if (filters.end_date && !filters.start_date) {
-    queryBuilder.andWhere(`${dateField} <= :endDate`, {
+    queryBuilder.andWhere(`${dateExpr} <= :endDate`, {
       endDate: filters.end_date,
     });
   }
   // If only date is provided (exact match)
   else if (filters.date) {
-    queryBuilder.andWhere(`${dateField} = :exactDate`, {
+    queryBuilder.andWhere(`${dateExpr} = :exactDate`, {
       exactDate: filters.date,
     });
   }

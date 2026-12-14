@@ -1,6 +1,7 @@
 import { BaseEntity } from "src/utils/base_utils/entities/baseEntity";
 import { Column, Entity, ManyToOne, JoinColumn } from "typeorm";
 import { Donor } from "src/dms/donor/entities/donor.entity";
+import { SQL_APP_TODAY } from "../../../utils/pakistan-time.util";
 
 /**
  * Legacy recurring plan (Meezan / bank gateways).
@@ -28,7 +29,11 @@ export class RecurringDonationPlan extends BaseEntity {
   @Column({ type: "int", nullable: true, default: null })
   paid_amount: number;
 
-  @Column({ type: "date", default: () => "CURRENT_DATE", nullable: true })
+  @Column({
+    type: "date",
+    default: () => SQL_APP_TODAY,
+    nullable: true,
+  })
   date: Date;
 
   @Column({ type: "varchar", nullable: true, default: null })

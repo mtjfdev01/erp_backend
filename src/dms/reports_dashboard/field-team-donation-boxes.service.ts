@@ -6,6 +6,7 @@ import {
   monthBounds,
   toNumber,
 } from "./report-format.util";
+import { sqlPktToday } from "../../utils/pakistan-time.util";
 
 export interface FieldTeamDonationBoxesQuery {
   period?: string;
@@ -91,7 +92,7 @@ export class FieldTeamDonationBoxesService {
         AND LOWER(COALESCE(b.status::text, '')) = 'active'
         AND (
           b.last_collection_date IS NULL
-          OR b.last_collection_date < CURRENT_DATE - INTERVAL '45 days'
+          OR b.last_collection_date < ${sqlPktToday()} - INTERVAL '45 days'
         )
     `);
     const silentCount = toNumber(silent[0]?.cnt);

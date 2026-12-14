@@ -1,18 +1,11 @@
 import {
   IsDateString,
-  IsInt,
   IsOptional,
   IsString,
   MaxLength,
-  Min,
 } from "class-validator";
 
 export class UpdateWorkLogDto {
-  @IsOptional()
-  @IsInt()
-  @Min(1)
-  task_id?: number | null;
-
   @IsOptional()
   @IsString()
   @MaxLength(2000)

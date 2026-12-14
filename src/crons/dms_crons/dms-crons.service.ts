@@ -9,6 +9,7 @@ import { ManualRecurringReminderService } from "../../dms/manual_recurring/manua
 import { ProcessManualRecurringRemindersDto } from "../../dms/manual_recurring/dto/manual-recurring-filters.dto";
 import { DmsTodosService } from "../../dms/todos/dms-todos.service";
 import { DonorFollowupCronService } from "../../dms/donor_relationship/donor-followup-cron.service";
+import { APP_TIMEZONE, sqlDateOrCreatedAtMatchesPktDay, todayYmdInPakistan } from "../../utils/pakistan-time.util";
 
 @Injectable()
 export class DmsCronsService {
@@ -29,7 +30,7 @@ export class DmsCronsService {
    */
   @Cron("* * * * *", {
     name: "pending-donation-call-center-follow-up",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handlePendingDonationCallCenterFollowUp() {
     try {
@@ -58,7 +59,7 @@ export class DmsCronsService {
    */
   @Cron("30 8 * * *", {
     name: "donor-followup-reminders",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleDonorFollowupReminders() {
     try {
@@ -89,7 +90,7 @@ export class DmsCronsService {
    */
   @Cron("0 10 * * *", {
     name: "recurring-campaign-donor-reminders",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleRecurringCampaignDonorReminders() {
     try {
@@ -123,7 +124,7 @@ export class DmsCronsService {
    */
   @Cron("30 1 * * *", {
     name: "meezan-nightly-status-sync",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleNightlyMeezanSync() {
     this.logger.log("⏰ Nightly Meezan status sync cron started");
@@ -136,7 +137,7 @@ export class DmsCronsService {
    */
   @Cron("0 2 * * *", {
     name: "daily-pending-donations-cleanup",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleDailyPendingDonationsCleanup() {
     this.logger.log("⏰ Daily pending donations cleanup cron started");
@@ -251,10 +252,11 @@ export class DmsCronsService {
   }
 
   /**
-   * Cleans up multiple pending/failed donations for donors on the current day.
+   * Cleans up multiple pending/failed donations for donors on the current PKT day.
    * Soft-archives only (is_archived = true) — never hard-deletes.
    * Logic:
-   * 1. Find all donors who have multiple non-archived donations on the current day.
+   * 1. Find all donors who have multiple non-archived donations on the current Asia/Karachi day
+   *    (business `date` OR created_at in PKT).
    * 2. For each such donor:
    *    a. If any 'completed' → archive ALL 'pending' and 'failed' for that day.
    *    b. If no 'completed' → keep the OLDEST 'pending', archive other 'pending'.
@@ -268,12 +270,15 @@ export class DmsCronsService {
     this.logger.log("Starting daily pending donations cleanup...");
 
     try {
-      // 1. Find all donors who have multiple donations on the current day.
+      const todayPkt = todayYmdInPakistan();
+      const todayMatch = sqlDateOrCreatedAtMatchesPktDay("donation", "todayPkt");
+
+      // 1. Find all donors who have multiple donations on the current PKT day.
       const donorsWithMultipleDonations = await this.donationRepository
         .createQueryBuilder("donation")
         .select("donation.donor_id", "donor_id")
         .addSelect("COUNT(donation.id)", "donation_count")
-        .where("donation.date = CURRENT_DATE")
+        .where(todayMatch, { todayPkt })
         .andWhere("donation.donor_id IS NOT NULL")
         .andWhere("donation.is_archived = false")
         .groupBy("donation.donor_id")
@@ -288,11 +293,11 @@ export class DmsCronsService {
         processedDonors++;
         const donorId = donorEntry.donor_id;
 
-        // Get all donations for this donor on the current day
+        // Get all donations for this donor on the current PKT day
         const allDonationsForDonor = await this.donationRepository
           .createQueryBuilder("donation")
           .where("donation.donor_id = :donorId", { donorId })
-          .andWhere("donation.date = CURRENT_DATE")
+          .andWhere(todayMatch, { todayPkt })
           .andWhere("donation.is_archived = false")
           .orderBy("donation.id", "ASC") // Order by ID to identify the 'first' pending
           .getMany();
@@ -379,7 +384,7 @@ export class DmsCronsService {
    */
   @Cron("*/15 * * * *", {
     name: "activate-manual-recurring-intents",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleActivateManualRecurringIntents() {
     try {
@@ -413,7 +418,7 @@ export class DmsCronsService {
    */
   @Cron("10 0 * * *", {
     name: "dms-todos-spawn-due-recurring",
-    timeZone: "Asia/Karachi",
+    timeZone: APP_TIMEZONE,
   })
   async handleDmsTodosDueRecurringSpawn() {
     try {
