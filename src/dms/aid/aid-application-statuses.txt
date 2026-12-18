@@ -1,0 +1,16 @@
+Aid Application Statuses
+========================
+
+draft                     Intake saved; not yet in the pipeline.
+incomplete                Missing details; needs completion.
+incomplete_docs           Required documents flagged as missing.
+submitted                 Submitted; waiting for verification.
+under_review              Under field investigation / verification.
+verification_completed    Investigation done; waiting for Program Manager.
+manager_review            Awaiting Program Manager recommendation.
+meal_approval_required    Awaiting MEAL approval.
+ceo_approval_required     Awaiting CEO approval.
+successful                Approved by CEO.
+delivered                 Aid delivered / closed successfully.
+rejected                  Rejected (terminal).
+out_of_area               Outside service area (terminal).

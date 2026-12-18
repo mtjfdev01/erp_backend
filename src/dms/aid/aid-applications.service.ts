@@ -509,14 +509,18 @@ export class AidApplicationsService {
         ? true
         : false;
 
+    const locked_at = locked
+      ? prev.locked === true && prev.locked_at
+        ? prev.locked_at
+        : new Date().toISOString()
+      : null;
+
     return {
       verification_status,
       recommendation_status,
       remarks,
       locked,
-      ...(locked
-        ? { locked_at: new Date().toISOString() }
-        : {}),
+      ...(locked_at ? { locked_at } : {}),
       updated_at: new Date().toISOString(),
     };
   }
@@ -643,6 +647,12 @@ export class AidApplicationsService {
         ? true
         : false;
 
+    const locked_at = locked
+      ? prev.locked === true && prev.locked_at
+        ? prev.locked_at
+        : new Date().toISOString()
+      : null;
+
     return {
       decision,
       remarks,
@@ -652,7 +662,7 @@ export class AidApplicationsService {
       approved_support,
       approved_amount,
       locked,
-      ...(locked ? { locked_at: new Date().toISOString() } : {}),
+      ...(locked_at ? { locked_at } : {}),
       updated_at: new Date().toISOString(),
     };
   }
@@ -1270,6 +1280,9 @@ export class AidApplicationsService {
     const location = [b?.tehsil || b?.city, b?.district]
       .filter(Boolean)
       .join(", ");
+    const currentAddress = String(
+      b?.current_address || b?.address || "",
+    ).trim();
     const vul = computeVulnerabilityScore({
       monthly_household_income: Number(b?.monthly_income) || null,
       household_members: members > 0 ? members : 1,
@@ -1299,6 +1312,7 @@ export class AidApplicationsService {
       stage: this.mapStatusToStage(app.status),
       members_count: members > 0 ? members : 1,
       location: location || null,
+      current_address: currentAddress || null,
       vulnerability_pct: vul.total,
       assigned_to_label: assignedName,
       family_head_name: head?.full_name || b?.full_name || null,
@@ -1511,6 +1525,12 @@ export class AidApplicationsService {
       ],
     });
     if (!app) throw new NotFoundException(`Application #${id} not found`);
+
+    // Heal: MEAL Preview already locked but status not advanced to CEO.
+    if (await this.advanceLockedMealToCeoIfNeeded(app, undefined, { via: "findOne_heal" })) {
+      await this.appRepo.save(app);
+    }
+
     const attachments = await this.attachmentRepo.find({
       where: { application_id: id, is_archived: false },
       relations: ["uploaded_by"],
@@ -2562,6 +2582,50 @@ export class AidApplicationsService {
     return this.findOne(id);
   }
 
+  /**
+   * When MEAL Preview is locked but status is still meal_approval_required,
+   * advance to CEO (heals stuck apps and completes Preview lock flow).
+   */
+  private async advanceLockedMealToCeoIfNeeded(
+    app: AidApplication,
+    user?: User,
+    opts: { via?: string; audit?: boolean } = {},
+  ): Promise<boolean> {
+    const meal = (app.meal_review as Record<string, unknown> | null) || null;
+    if (
+      meal?.locked !== true ||
+      app.status !== AidApplicationStatus.MEAL_APPROVAL_REQUIRED
+    ) {
+      return false;
+    }
+    const prevStatus = app.status;
+    app.status = AidApplicationStatus.CEO_APPROVAL_REQUIRED;
+    app.ceo_approval_status = AidCeoApprovalStatus.PENDING;
+    const prevRec =
+      (app.investigation_recommendation || {}) as Record<string, unknown>;
+    app.investigation_recommendation = {
+      ...prevRec,
+      meal_forwarded_at:
+        prevRec.meal_forwarded_at || new Date().toISOString(),
+      meal_forwarded_by_id:
+        prevRec.meal_forwarded_by_id ?? user?.id ?? null,
+      submitted_by_role: "meal",
+    };
+    if (opts.audit !== false) {
+      await this.safeAudit({
+        app,
+        action: AID_AUDIT_ACTIONS.MEAL_FORWARDED,
+        user,
+        changes: buildAidStatusChange(prevStatus, app.status),
+        metadata: {
+          meal_forwarded: true,
+          via: opts.via || "meal_locked",
+        },
+      });
+    }
+    return true;
+  }
+
   /** Save MEAL review from Preview tab (requires meal_edit). */
   async updateMealReview(
     id: number,
@@ -2581,6 +2645,13 @@ export class AidApplicationsService {
       { allowUnlock },
     );
     app.updated_by = user || null;
+
+    const prevStatus = app.status;
+    const advancedToCeo = await this.advanceLockedMealToCeoIfNeeded(app, user, {
+      via: "preview_lock",
+      audit: false,
+    });
+
     await this.appRepo.save(app);
     const mealChanges = buildJsonObjectChanges(
       "meal_review",
@@ -2591,21 +2662,32 @@ export class AidApplicationsService {
         "recommendation_status",
         "remarks",
         "locked",
+        "locked_at",
       ],
     );
     await this.safeAudit({
       app,
-      action: AID_AUDIT_ACTIONS.MEAL_UPDATED,
+      action: advancedToCeo
+        ? AID_AUDIT_ACTIONS.MEAL_FORWARDED
+        : AID_AUDIT_ACTIONS.MEAL_UPDATED,
       user,
-      changes: mealChanges.length
-        ? mealChanges
-        : [
-            {
-              field: "meal_review",
-              old_value: serializeAidAuditValue(before),
-              new_value: serializeAidAuditValue(app.meal_review),
-            },
-          ],
+      changes: [
+        ...(mealChanges.length
+          ? mealChanges
+          : [
+              {
+                field: "meal_review",
+                old_value: serializeAidAuditValue(before),
+                new_value: serializeAidAuditValue(app.meal_review),
+              },
+            ]),
+        ...(advancedToCeo
+          ? buildAidStatusChange(prevStatus, app.status)
+          : []),
+      ],
+      metadata: advancedToCeo
+        ? { meal_forwarded: true, via: "preview_lock" }
+        : undefined,
     });
     return this.findOne(id);
   }
