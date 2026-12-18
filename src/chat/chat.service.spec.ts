@@ -43,6 +43,7 @@ describe('ChatService.linkMessageToTask', () => {
     broadcastConversationUpdate: jest.fn(),
     broadcastNewMessage: jest.fn(),
     broadcastMessageReactionUpdated: jest.fn(),
+    broadcastUserAvatarUpdated: jest.fn(),
   };
 
   let service: ChatService;
@@ -80,6 +81,29 @@ describe('ChatService.linkMessageToTask', () => {
       expect.stringContaining("to_jsonb(u)->>'avatar_url'"),
     );
     expect(users[0].avatar_url).toBe(avatarUrl);
+  });
+
+  it('persists and broadcasts profile avatars with their update timestamp', async () => {
+    const avatarUrl = 'data:image/jpeg;base64,profile-photo';
+    const updatedAt = new Date('2026-12-14T09:00:00.000Z');
+    messageRepo.manager.query.mockResolvedValue([{ updated_at: updatedAt }]);
+
+    const result = await service.updateUserAvatar('7', avatarUrl);
+
+    expect(messageRepo.manager.query).toHaveBeenCalledWith(
+      expect.stringContaining('RETURNING updated_at'),
+      ['7', avatarUrl],
+    );
+    expect(result).toEqual({
+      userId: '7',
+      avatarUrl,
+      updatedAt: updatedAt.toISOString(),
+    });
+    expect(chatGateway.broadcastUserAvatarUpdated).toHaveBeenCalledWith(
+      '7',
+      avatarUrl,
+      updatedAt.toISOString(),
+    );
   });
 
   it('persists the task link for a conversation participant', async () => {

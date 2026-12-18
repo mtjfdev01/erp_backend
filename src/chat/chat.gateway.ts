@@ -511,11 +511,12 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   }
 
   // ADDED: Broadcast profile picture updates to all connected clients
-  broadcastUserAvatarUpdated(userId: string, avatarUrl: string | null) {
+  broadcastUserAvatarUpdated(userId: string, avatarUrl: string | null, updatedAt: string) {
     if (!this.server || !userId) return;
     this.server.emit('user_avatar_updated', {
       userId: String(userId),
       avatarUrl: avatarUrl || null,
+      updatedAt,
     });
   }
 
