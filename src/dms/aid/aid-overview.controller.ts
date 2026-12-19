@@ -1,4 +1,4 @@
-import { Controller, Get, HttpStatus, Query, Res, UseGuards } from "@nestjs/common";
+import { Controller, Get, HttpStatus, Query, Req, Res, UseGuards } from "@nestjs/common";
 import { Response } from "express";
 import { JwtGuard } from "../../auth/jwt.guard";
 import { RequiredPermissions } from "../../permissions/decorators/require-permission.decorator";
@@ -18,14 +18,18 @@ export class AidOverviewController {
     @Query("start_date") startDate: string,
     @Query("end_date") endDate: string,
     @Query("program") program: string,
+    @Req() req: any,
     @Res() res: Response,
   ) {
-    const data = await this.overviewService.getOverview({
-      date,
-      start_date: startDate,
-      end_date: endDate,
-      program,
-    });
+    const data = await this.overviewService.getOverview(
+      {
+        date,
+        start_date: startDate,
+        end_date: endDate,
+        program,
+      },
+      req?.user ?? null,
+    );
     return res.status(HttpStatus.OK).json({
       success: true,
       message: "Welfare overview retrieved",

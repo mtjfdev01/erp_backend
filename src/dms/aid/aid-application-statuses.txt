@@ -12,5 +12,5 @@ meal_approval_required    Awaiting MEAL approval.
 ceo_approval_required     Awaiting CEO approval.
 successful                Approved by CEO.
 delivered                 Aid delivered / closed successfully.
-rejected                  Rejected (terminal).
+rejected                  Not Approved
 out_of_area               Outside service area (terminal).

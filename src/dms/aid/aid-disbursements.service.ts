@@ -20,6 +20,11 @@ import {
 } from "./dto/aid.dto";
 import { AidApplication } from "./entities/aid-application.entity";
 import { AidDisbursement } from "./entities/aid-disbursement.entity";
+import { PermissionsService } from "../../permissions/permissions.service";
+import {
+  excludeHealthAidApplications,
+  isProgramDepartmentUser,
+} from "./aid-program-scope";
 
 const ELIGIBLE_APP_STATUSES = [
   AidApplicationStatus.SUCCESSFUL,
@@ -59,7 +64,18 @@ export class AidDisbursementsService {
     private readonly disbRepo: Repository<AidDisbursement>,
     @InjectRepository(AidApplication)
     private readonly appRepo: Repository<AidApplication>,
+    private readonly permissionsService: PermissionsService,
   ) {}
+
+  private async programDepartmentHidesHealth(user?: User | null) {
+    if (!isProgramDepartmentUser(user) || !user?.id) return false;
+    if (Number(user.id) === -1) return false;
+    const superAdmin = await this.permissionsService.hasPermission(
+      Number(user.id),
+      "super_admin",
+    );
+    return !superAdmin;
+  }
 
   /** Derive installment plan size + amounts from the approved application. */
   private planFromApplication(app: AidApplication): {
@@ -297,6 +313,11 @@ export class AidDisbursementsService {
         rat: query.requested_aid_type,
       });
     }
+    excludeHealthAidApplications(
+      qb,
+      "app",
+      await this.programDepartmentHidesHealth(user),
+    );
     if (query.fund_source) {
       qb.andWhere("d.fund_source ILIKE :fs", {
         fs: `%${query.fund_source}%`,
