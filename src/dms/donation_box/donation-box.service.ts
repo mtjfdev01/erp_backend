@@ -1740,9 +1740,9 @@ export class DonationBoxService {
         }
       }
 
-      const nextStatus =
-        (scalarPatch.status as BoxStatus | undefined) ?? donationBox.status;
-      if (nextStatus === BoxStatus.REMOVED) {
+      // Removal date is required only when this update sets status to Removed.
+      // Other edits, including changing Removed → Active, must not ask for it.
+      if (scalarPatch.status === BoxStatus.REMOVED) {
         const providedRemovalDate =
           scalarPatch.removal_date !== undefined
             ? scalarPatch.removal_date

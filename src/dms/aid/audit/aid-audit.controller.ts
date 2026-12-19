@@ -4,6 +4,7 @@ import {
   HttpStatus,
   Param,
   Query,
+  Req,
   Res,
   UseGuards,
 } from "@nestjs/common";
@@ -84,6 +85,7 @@ export class AidAuditController {
     @Query("pageSize") pageSize: string,
     @Query("sortField") sortField: string,
     @Query("sortOrder") sortOrder: string,
+    @Req() req: any,
     @Res() res: Response,
   ) {
     const result = await this.applicationsService.findAll({
@@ -103,7 +105,7 @@ export class AidAuditController {
       pageSize: pageSize ? Number(pageSize) : 20,
       sortField: sortField || "updated_at",
       sortOrder: sortOrder || "DESC",
-    });
+    }, req?.user ?? null);
     return res.status(HttpStatus.OK).json({
       success: true,
       message: "Aid audit application list retrieved",

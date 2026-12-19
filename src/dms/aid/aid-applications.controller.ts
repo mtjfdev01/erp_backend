@@ -318,7 +318,11 @@ export class AidApplicationsController {
 
   @Get(":id")
   @RequiredPermissions([...AID_APPLICATIONS_VIEW_GUARD])
-  async findOne(@Param("id") id: string, @Res() res: Response) {
+  async findOne(
+    @Param("id") id: string,
+    @Req() req: any,
+    @Res() res: Response,
+  ) {
     const numId = Number(id);
     if (!Number.isInteger(numId) || numId <= 0) {
       return res.status(HttpStatus.BAD_REQUEST).json({
@@ -327,7 +331,7 @@ export class AidApplicationsController {
         data: null,
       });
     }
-    const data = await this.applicationsService.findOne(numId);
+    const data = await this.applicationsService.findOne(numId, req?.user ?? null);
     return res.status(HttpStatus.OK).json({
       success: true,
       message: "Application retrieved",

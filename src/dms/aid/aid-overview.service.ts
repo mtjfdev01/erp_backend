@@ -4,6 +4,12 @@ import { Repository } from "typeorm";
 import { AidApplicationStatus, AidRequestType } from "./aid.enums";
 import { AidApplication } from "./entities/aid-application.entity";
 import { AidPerson } from "./entities/aid-person.entity";
+import { PermissionsService } from "../../permissions/permissions.service";
+import { User } from "../../users/user.entity";
+import {
+  excludeHealthAidApplications,
+  isProgramDepartmentUser,
+} from "./aid-program-scope";
 
 const PROGRAM_BUDGET_PKR: Record<string, number> = {
   ration: 1_600_000,
@@ -64,7 +70,18 @@ export class AidOverviewService {
     private readonly appRepo: Repository<AidApplication>,
     @InjectRepository(AidPerson)
     private readonly personRepo: Repository<AidPerson>,
+    private readonly permissionsService: PermissionsService,
   ) {}
+
+  private async programDepartmentHidesHealth(user?: User | null) {
+    if (!isProgramDepartmentUser(user) || !user?.id) return false;
+    if (Number(user.id) === -1) return false;
+    const superAdmin = await this.permissionsService.hasPermission(
+      Number(user.id),
+      "super_admin",
+    );
+    return !superAdmin;
+  }
 
   private parseYmd(value?: string | null): Date | null {
     if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) return null;
@@ -241,12 +258,15 @@ export class AidOverviewService {
     return true;
   }
 
-  async getOverview(params: {
-    date?: string;
-    start_date?: string;
-    end_date?: string;
-    program?: string;
-  }) {
+  async getOverview(
+    params: {
+      date?: string;
+      start_date?: string;
+      end_date?: string;
+      program?: string;
+    },
+    user?: User | null,
+  ) {
     const { start, end, mode } = this.resolveDateRange(params);
     const program =
       params.program && params.program !== "all" ? params.program : null;
@@ -258,6 +278,11 @@ export class AidOverviewService {
     if (program) {
       qb.andWhere("a.requested_aid_type = :program", { program });
     }
+    excludeHealthAidApplications(
+      qb,
+      "a",
+      await this.programDepartmentHidesHealth(user),
+    );
 
     const fetched = await qb.getMany();
     // Welfare overview ignores data-entry / drafts until they enter the pipeline.

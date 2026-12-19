@@ -11,6 +11,11 @@ import { PermissionsService } from "../../permissions/permissions.service";
 import { DataScopeService } from "../../permissions/data-scope/data-scope.service";
 import type { ResolvedDataScope } from "../../permissions/data-scope/data-scope.types";
 import { Department, User } from "../../users/user.entity";
+import {
+  excludeHealthAidApplications,
+  isHealthAidApplication,
+  isProgramDepartmentUser,
+} from "./aid-program-scope";
 import { UsersService } from "../../users/users.service";
 import { S3StorageService } from "../../utils/storage/s3-storage.service";
 import {
@@ -447,6 +452,14 @@ export class AidApplicationsService {
     return this.permissionsService.hasPermission(Number(user.id), "super_admin");
   }
 
+  /** Program department users do not see Health applications. Super admin still sees all. */
+  private async programDepartmentHidesHealth(
+    user?: User | null,
+  ): Promise<boolean> {
+    if (!isProgramDepartmentUser(user)) return false;
+    return !(await this.userIsSuperAdmin(user ?? undefined));
+  }
+
   private normalizeMealReview(
     raw: Record<string, unknown> | null | undefined,
     previous: Record<string, unknown> | null = null,
@@ -509,15 +522,39 @@ export class AidApplicationsService {
         ? true
         : false;
 
+    const locked_at = locked
+      ? prev.locked === true && prev.locked_at
+        ? prev.locked_at
+        : new Date().toISOString()
+      : null;
+
     return {
       verification_status,
       recommendation_status,
       remarks,
       locked,
-      ...(locked
-        ? { locked_at: new Date().toISOString() }
-        : {}),
+      ...(locked_at ? { locked_at } : {}),
       updated_at: new Date().toISOString(),
+    };
+  }
+
+  private stampMealReviewActor(
+    next: Record<string, unknown> | null,
+    previous: Record<string, unknown> | null,
+    user?: User,
+  ): Record<string, unknown> | null {
+    if (!next) return null;
+    const prev = previous && typeof previous === "object" ? previous : {};
+    const actorId = user?.id ?? this.actorId(prev.updated_by_id);
+    const locked = next.locked === true;
+    return {
+      ...next,
+      updated_by_id: actorId,
+      locked_by_id: locked
+        ? prev.locked === true
+          ? this.actorId(prev.locked_by_id) || actorId
+          : actorId
+        : null,
     };
   }
 
@@ -643,6 +680,12 @@ export class AidApplicationsService {
         ? true
         : false;
 
+    const locked_at = locked
+      ? prev.locked === true && prev.locked_at
+        ? prev.locked_at
+        : new Date().toISOString()
+      : null;
+
     return {
       decision,
       remarks,
@@ -652,7 +695,7 @@ export class AidApplicationsService {
       approved_support,
       approved_amount,
       locked,
-      ...(locked ? { locked_at: new Date().toISOString() } : {}),
+      ...(locked_at ? { locked_at } : {}),
       updated_at: new Date().toISOString(),
     };
   }
@@ -761,6 +804,156 @@ export class AidApplicationsService {
       first_name: user.first_name || null,
       last_name: user.last_name || null,
       email: user.email || null,
+    };
+  }
+
+  private actorId(value: unknown): number | null {
+    const n = Number(value);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+
+  /** Resolve manager / MEAL / CEO actors for History from stored ids, then audit. */
+  private async resolveJourneyActors(app: AidApplication) {
+    const rec =
+      (app.investigation_recommendation as Record<string, unknown> | null) || {};
+    const meal = (app.meal_review as Record<string, unknown> | null) || {};
+
+    let managerId = this.actorId(rec.manager_forwarded_by_id);
+    if (
+      !managerId &&
+      String(rec.submitted_by_role || "").toLowerCase() === "program_manager"
+    ) {
+      managerId = this.actorId(rec.submitted_by_id);
+    }
+    let mealId =
+      this.actorId(rec.meal_forwarded_by_id) ||
+      this.actorId(meal.locked_by_id) ||
+      this.actorId(meal.updated_by_id);
+    let ceoId =
+      this.actorId(app.ceo_decided_by_id) ||
+      this.actorId((app as any).ceo_decided_by?.id);
+
+    const managerDone = Boolean(
+      rec.manager_forwarded_at || rec.manager_recommendation,
+    );
+    const mealDone = Boolean(
+      rec.meal_forwarded_at ||
+        meal.locked === true ||
+        meal.verification_status ||
+        meal.recommendation_status,
+    );
+    const ceoDone = Boolean(
+      app.ceo_decided_at ||
+        app.ceo_approval_status === AidCeoApprovalStatus.APPROVED ||
+        app.ceo_approval_status === AidCeoApprovalStatus.REJECTED,
+    );
+
+    const auditActors: Record<string, ReturnType<AidApplicationsService["pickAuditActor"]>> =
+      {};
+    if (
+      (managerDone && !managerId) ||
+      (mealDone && !mealId) ||
+      (ceoDone && !ceoId)
+    ) {
+      try {
+        const logs = await this.aidAudit.findByApplicationId(app.id);
+        // Skip system/heal rows that have no performer so the real reviewer is used.
+        const latest = (actions: string[]) =>
+          logs.find(
+            (row) =>
+              actions.includes(row.action) &&
+              this.actorId(row.performed_by_id) != null,
+          ) || null;
+        if (!managerId) {
+          const row = latest([
+            AID_AUDIT_ACTIONS.MANAGER_FORWARDED,
+            AID_AUDIT_ACTIONS.VERIFICATION_NOT_REQUIRED,
+          ]);
+          managerId = this.actorId(row?.performed_by_id);
+          if (row?.performed_by) {
+            auditActors.manager = this.pickAuditActor(row.performed_by);
+          }
+        }
+        if (!mealId) {
+          const row = latest([
+            AID_AUDIT_ACTIONS.MEAL_FORWARDED,
+            AID_AUDIT_ACTIONS.MEAL_UPDATED,
+          ]);
+          mealId = this.actorId(row?.performed_by_id);
+          if (row?.performed_by) {
+            auditActors.meal = this.pickAuditActor(row.performed_by);
+          }
+        }
+        if (!ceoId) {
+          const row = latest([AID_AUDIT_ACTIONS.CEO_DECIDED]);
+          ceoId = this.actorId(row?.performed_by_id);
+          if (row?.performed_by) {
+            auditActors.ceo = this.pickAuditActor(row.performed_by);
+          }
+        }
+      } catch {
+        /* History names are best-effort; application load must still succeed. */
+      }
+    }
+
+    const ids = [managerId, mealId, ceoId].filter(
+      (id): id is number => id != null,
+    );
+    const users = ids.length ? await this.usersService.findByIds(ids) : [];
+    const byId = new Map(
+      users.map((user) => [user.id, this.pickAuditActor(user)]),
+    );
+
+    const missingLookup =
+      (managerId != null && !byId.get(managerId) && !auditActors.manager) ||
+      (mealId != null && !byId.get(mealId) && !auditActors.meal) ||
+      (ceoId != null &&
+        !this.pickAuditActor((app as any).ceo_decided_by) &&
+        !byId.get(ceoId) &&
+        !auditActors.ceo);
+    if (missingLookup) {
+      try {
+        const logs = await this.aidAudit.findByApplicationId(app.id);
+        const byPerformer = (id: number | null) =>
+          id == null
+            ? null
+            : this.pickAuditActor(
+                logs.find((row) => Number(row.performed_by_id) === id)
+                  ?.performed_by,
+              );
+        if (managerId != null && !byId.get(managerId) && !auditActors.manager) {
+          auditActors.manager = byPerformer(managerId);
+        }
+        if (mealId != null && !byId.get(mealId) && !auditActors.meal) {
+          auditActors.meal = byPerformer(mealId);
+        }
+        if (
+          ceoId != null &&
+          !byId.get(ceoId) &&
+          !auditActors.ceo &&
+          !this.pickAuditActor((app as any).ceo_decided_by)
+        ) {
+          auditActors.ceo = byPerformer(ceoId);
+        }
+      } catch {
+        /* History names are best-effort. */
+      }
+    }
+
+    return {
+      manager_forwarded_by:
+        (managerId != null ? byId.get(managerId) : null) ||
+        auditActors.manager ||
+        null,
+      meal_forwarded_by:
+        (mealId != null ? byId.get(mealId) : null) ||
+        auditActors.meal ||
+        null,
+      ceo_decided_by:
+        this.pickAuditActor((app as any).ceo_decided_by) ||
+        (ceoId != null ? byId.get(ceoId) : null) ||
+        auditActors.ceo ||
+        null,
     };
   }
 
@@ -1139,6 +1332,7 @@ export class AidApplicationsService {
       assigned_to_user_id?: number | string;
     },
     verificationScope?: ResolvedDataScope | null,
+    hideHealth = false,
   ) {
     const base = () => {
       const qb = this.appRepo
@@ -1149,6 +1343,7 @@ export class AidApplicationsService {
         .leftJoin("household.head_person", "hh_head")
         .where("a.is_archived = :archived", { archived: false });
       this.applyListFilters(qb, params);
+      excludeHealthAidApplications(qb, "a", hideHealth);
       this.applyVerificationAssigneeScope(
         qb,
         verificationScope ?? null,
@@ -1270,6 +1465,9 @@ export class AidApplicationsService {
     const location = [b?.tehsil || b?.city, b?.district]
       .filter(Boolean)
       .join(", ");
+    const currentAddress = String(
+      b?.current_address || b?.address || "",
+    ).trim();
     const vul = computeVulnerabilityScore({
       monthly_household_income: Number(b?.monthly_income) || null,
       household_members: members > 0 ? members : 1,
@@ -1299,6 +1497,7 @@ export class AidApplicationsService {
       stage: this.mapStatusToStage(app.status),
       members_count: members > 0 ? members : 1,
       location: location || null,
+      current_address: currentAddress || null,
       vulnerability_pct: vul.total,
       assigned_to_label: assignedName,
       family_head_name: head?.full_name || b?.full_name || null,
@@ -1362,6 +1561,8 @@ export class AidApplicationsService {
       .take(pageSize);
 
     this.applyListFilters(qb, params);
+    const hideHealth = await this.programDepartmentHidesHealth(user);
+    excludeHealthAidApplications(qb, "a", hideHealth);
 
     const isEntryBoard = params.queue === "entry";
     const isDraftsBoard = params.queue === "drafts";
@@ -1469,6 +1670,7 @@ export class AidApplicationsService {
     const stage_counts = await this.buildStageCounts(
       params,
       isVerificationBoard ? verificationScope : null,
+      hideHealth,
     );
 
     const districtRows = await this.appRepo
@@ -1495,7 +1697,7 @@ export class AidApplicationsService {
     };
   }
 
-  async findOne(id: number) {
+  async findOne(id: number, user?: User | null) {
     const app = await this.appRepo.findOne({
       where: { id, is_archived: false },
       relations: [
@@ -1511,6 +1713,18 @@ export class AidApplicationsService {
       ],
     });
     if (!app) throw new NotFoundException(`Application #${id} not found`);
+    if (
+      (await this.programDepartmentHidesHealth(user)) &&
+      isHealthAidApplication(app.requested_aid_type)
+    ) {
+      throw new NotFoundException(`Application #${id} not found`);
+    }
+
+    // Heal: MEAL Preview already locked but status not advanced to CEO.
+    if (await this.advanceLockedMealToCeoIfNeeded(app, undefined, { via: "findOne_heal" })) {
+      await this.appRepo.save(app);
+    }
+
     const attachments = await this.attachmentRepo.find({
       where: { application_id: id, is_archived: false },
       relations: ["uploaded_by"],
@@ -1556,12 +1770,17 @@ export class AidApplicationsService {
       (app as any).writer as AidPerson | null,
       attachments,
     );
+    const journeyActors = await this.resolveJourneyActors(app);
 
     return {
       ...app,
       beneficiary,
       writer,
       created_by: this.pickAuditActor((app as any).created_by),
+      verified_by: this.pickAuditActor((app as any).verified_by),
+      manager_forwarded_by: journeyActors.manager_forwarded_by,
+      meal_forwarded_by: journeyActors.meal_forwarded_by,
+      ceo_decided_by: journeyActors.ceo_decided_by,
       attachments,
       duplicate_flags,
       aid_history,
@@ -2383,11 +2602,15 @@ export class AidApplicationsService {
     }
     if (dto.meal_review !== undefined) {
       await this.assertCanEditMeal(user);
-      app.meal_review = this.normalizeMealReview(
+    app.meal_review = this.stampMealReviewActor(
+      this.normalizeMealReview(
         dto.meal_review as Record<string, unknown> | null,
         (app.meal_review as Record<string, unknown> | null) || null,
         { allowUnlock: await this.userIsSuperAdmin(user) },
-      );
+      ),
+      (app.meal_review as Record<string, unknown> | null) || null,
+      user,
+    );
     }
 
     if (dto.investigation_recommendation !== undefined) {
@@ -2562,6 +2785,54 @@ export class AidApplicationsService {
     return this.findOne(id);
   }
 
+  /**
+   * When MEAL Preview is locked but status is still meal_approval_required,
+   * advance to CEO (heals stuck apps and completes Preview lock flow).
+   */
+  private async advanceLockedMealToCeoIfNeeded(
+    app: AidApplication,
+    user?: User,
+    opts: { via?: string; audit?: boolean } = {},
+  ): Promise<boolean> {
+    const meal = (app.meal_review as Record<string, unknown> | null) || null;
+    if (
+      meal?.locked !== true ||
+      app.status !== AidApplicationStatus.MEAL_APPROVAL_REQUIRED
+    ) {
+      return false;
+    }
+    const prevStatus = app.status;
+    app.status = AidApplicationStatus.CEO_APPROVAL_REQUIRED;
+    app.ceo_approval_status = AidCeoApprovalStatus.PENDING;
+    const prevRec =
+      (app.investigation_recommendation || {}) as Record<string, unknown>;
+    app.investigation_recommendation = {
+      ...prevRec,
+      meal_forwarded_at:
+        prevRec.meal_forwarded_at || new Date().toISOString(),
+      meal_forwarded_by_id:
+        prevRec.meal_forwarded_by_id ??
+        meal.locked_by_id ??
+        meal.updated_by_id ??
+        user?.id ??
+        null,
+      submitted_by_role: "meal",
+    };
+    if (opts.audit !== false) {
+      await this.safeAudit({
+        app,
+        action: AID_AUDIT_ACTIONS.MEAL_FORWARDED,
+        user,
+        changes: buildAidStatusChange(prevStatus, app.status),
+        metadata: {
+          meal_forwarded: true,
+          via: opts.via || "meal_locked",
+        },
+      });
+    }
+    return true;
+  }
+
   /** Save MEAL review from Preview tab (requires meal_edit). */
   async updateMealReview(
     id: number,
@@ -2575,12 +2846,23 @@ export class AidApplicationsService {
     await this.assertCanEditMeal(user);
     const before = (app.meal_review as Record<string, unknown> | null) || null;
     const allowUnlock = await this.userIsSuperAdmin(user);
-    app.meal_review = this.normalizeMealReview(
-      dto as unknown as Record<string, unknown>,
+    app.meal_review = this.stampMealReviewActor(
+      this.normalizeMealReview(
+        dto as unknown as Record<string, unknown>,
+        before,
+        { allowUnlock },
+      ),
       before,
-      { allowUnlock },
+      user,
     );
     app.updated_by = user || null;
+
+    const prevStatus = app.status;
+    const advancedToCeo = await this.advanceLockedMealToCeoIfNeeded(app, user, {
+      via: "preview_lock",
+      audit: false,
+    });
+
     await this.appRepo.save(app);
     const mealChanges = buildJsonObjectChanges(
       "meal_review",
@@ -2591,21 +2873,32 @@ export class AidApplicationsService {
         "recommendation_status",
         "remarks",
         "locked",
+        "locked_at",
       ],
     );
     await this.safeAudit({
       app,
-      action: AID_AUDIT_ACTIONS.MEAL_UPDATED,
+      action: advancedToCeo
+        ? AID_AUDIT_ACTIONS.MEAL_FORWARDED
+        : AID_AUDIT_ACTIONS.MEAL_UPDATED,
       user,
-      changes: mealChanges.length
-        ? mealChanges
-        : [
-            {
-              field: "meal_review",
-              old_value: serializeAidAuditValue(before),
-              new_value: serializeAidAuditValue(app.meal_review),
-            },
-          ],
+      changes: [
+        ...(mealChanges.length
+          ? mealChanges
+          : [
+              {
+                field: "meal_review",
+                old_value: serializeAidAuditValue(before),
+                new_value: serializeAidAuditValue(app.meal_review),
+              },
+            ]),
+        ...(advancedToCeo
+          ? buildAidStatusChange(prevStatus, app.status)
+          : []),
+      ],
+      metadata: advancedToCeo
+        ? { meal_forwarded: true, via: "preview_lock" }
+        : undefined,
     });
     return this.findOne(id);
   }
