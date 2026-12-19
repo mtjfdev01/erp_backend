@@ -38,6 +38,13 @@ export class ChatService implements OnModuleInit {
     try {
       const rawUsers = await this.messageRepo.manager.query(
         `SELECT u.id, u.name, u.email, u.role, u.status, u.department_id,
+                to_jsonb(u)->>'manager_id' AS manager_id,
+                COALESCE(
+                  (SELECT array_agg(um.manager_id ORDER BY um.manager_id)
+                   FROM user_managers um
+                   WHERE um.user_id = u.id),
+                  ARRAY[]::integer[]
+                ) AS manager_ids,
                 COALESCE(p.avatar_url, to_jsonb(u)->>'avatar_url') AS avatar_url,
                 p.updated_at AS avatar_updated_at
          FROM users u
@@ -58,6 +65,8 @@ export class ChatService implements OnModuleInit {
           role: u.role || 'user',
           department: u.department_id || 'general',
           department_id: u.department_id || 'general',
+          manager_id: u.manager_id || null,
+          manager_ids: Array.isArray(u.manager_ids) ? u.manager_ids : [],
           status: u.status || 'offline',
           avatar_url: u.avatar_url || null,
           avatar_updated_at: u.avatar_updated_at || null,
@@ -65,8 +74,11 @@ export class ChatService implements OnModuleInit {
         };
       });
     } catch (err) {
-      this.logger.warn('Could not fetch chat users: ' + err);
-      return [];
+      this.logger.error(
+        'Could not fetch chat users.',
+        err instanceof Error ? err.stack : undefined,
+      );
+      throw new InternalServerErrorException('Could not fetch chat users.');
     }
   }
 
