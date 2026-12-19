@@ -71,6 +71,8 @@ describe('ChatService.linkMessageToTask', () => {
         id: 7,
         name: 'Sam User',
         email: 'sam@example.test',
+        manager_id: null,
+        manager_ids: [3, 4],
         avatar_url: avatarUrl,
       },
     ]);
@@ -80,7 +82,17 @@ describe('ChatService.linkMessageToTask', () => {
     expect(messageRepo.manager.query).toHaveBeenCalledWith(
       expect.stringContaining("to_jsonb(u)->>'avatar_url'"),
     );
+    expect(messageRepo.manager.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM user_managers um'),
+    );
     expect(users[0].avatar_url).toBe(avatarUrl);
+    expect(users[0].manager_ids).toEqual([3, 4]);
+  });
+
+  it('surfaces user-directory database failures instead of returning a stale-capable empty result', async () => {
+    messageRepo.manager.query.mockRejectedValue(new Error('database unavailable'));
+
+    await expect(service.getChatUsers()).rejects.toThrow('Could not fetch chat users.');
   });
 
   it('persists and broadcasts profile avatars with their update timestamp', async () => {
