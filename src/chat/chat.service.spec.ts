@@ -66,16 +66,22 @@ describe('ChatService.linkMessageToTask', () => {
 
   it('returns the saved profile avatar when listing chat users', async () => {
     const avatarUrl = 'data:image/jpeg;base64,profile-photo';
-    messageRepo.manager.query.mockResolvedValue([
-      {
-        id: 7,
-        name: 'Sam User',
-        email: 'sam@example.test',
-        manager_id: null,
-        manager_ids: [3, 4],
-        avatar_url: avatarUrl,
-      },
-    ]);
+    messageRepo.manager.query
+      .mockResolvedValueOnce([
+        {
+          id: 7,
+          name: 'Sam User',
+          email: 'sam@example.test',
+          manager_id: null,
+          avatar_url: avatarUrl,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          user_id: 7,
+          manager_ids: [3, 4],
+        },
+      ]);
 
     const users = await service.getChatUsers();
 
@@ -83,10 +89,31 @@ describe('ChatService.linkMessageToTask', () => {
       expect.stringContaining("to_jsonb(u)->>'avatar_url'"),
     );
     expect(messageRepo.manager.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM user_managers um'),
+      expect.stringContaining('FROM user_managers'),
     );
     expect(users[0].avatar_url).toBe(avatarUrl);
     expect(users[0].manager_ids).toEqual([3, 4]);
+  });
+
+  it('still returns users when the optional multi-manager relationship table is unavailable', async () => {
+    const avatarUrl = 'data:image/jpeg;base64,profile-photo';
+    messageRepo.manager.query
+      .mockResolvedValueOnce([
+        {
+          id: 7,
+          name: 'Sam User',
+          email: 'sam@example.test',
+          manager_id: 3,
+          avatar_url: avatarUrl,
+        },
+      ])
+      .mockRejectedValueOnce(new Error('relation "user_managers" does not exist'));
+
+    const users = await service.getChatUsers();
+
+    expect(users[0].avatar_url).toBe(avatarUrl);
+    expect(users[0].manager_id).toBe(3);
+    expect(users[0].manager_ids).toEqual([3]);
   });
 
   it('surfaces user-directory database failures instead of returning a stale-capable empty result', async () => {
