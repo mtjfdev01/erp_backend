@@ -39,23 +39,42 @@ export class ChatService implements OnModuleInit {
       const rawUsers = await this.messageRepo.manager.query(
         `SELECT u.id, u.name, u.email, u.role, u.status, u.department_id,
                 to_jsonb(u)->>'manager_id' AS manager_id,
-                COALESCE(
-                  (SELECT array_agg(um.manager_id ORDER BY um.manager_id)
-                   FROM user_managers um
-                   WHERE um.user_id = u.id),
-                  ARRAY[]::integer[]
-                ) AS manager_ids,
                 COALESCE(p.avatar_url, to_jsonb(u)->>'avatar_url') AS avatar_url,
                 p.updated_at AS avatar_updated_at
          FROM users u
          LEFT JOIN chat_user_profiles p ON p.user_id = u.id::text
          ORDER BY u.id ASC`
       );
+      let reportingManagers: any[] = [];
+      try {
+        reportingManagers = await this.messageRepo.manager.query(
+          `SELECT user_id, array_agg(manager_id ORDER BY manager_id) AS manager_ids
+           FROM user_managers
+           GROUP BY user_id`,
+        );
+      } catch (err) {
+        this.logger.warn(
+          `Could not load multi-manager relationships: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+
+      const managerIdsByUserId = new Map(
+        (reportingManagers || []).map((row: any) => [
+          String(row.user_id),
+          Array.isArray(row.manager_ids) ? row.manager_ids : [],
+        ]),
+      );
       return (rawUsers || []).map((u: any) => {
         const displayName = u.name && u.name.trim() ? u.name.trim() : (u.email ? u.email.split('@')[0] : 'User');
         const parts = displayName.split(' ');
         const firstName = parts[0] || displayName;
         const lastName = parts.slice(1).join(' ') || '';
+        const managerIds = managerIdsByUserId.get(String(u.id)) || [];
+        if (u.manager_id && !managerIds.map(String).includes(String(u.manager_id))) {
+          managerIds.push(u.manager_id);
+        }
         return {
           id: u.id,
           name: displayName,
@@ -66,7 +85,7 @@ export class ChatService implements OnModuleInit {
           department: u.department_id || 'general',
           department_id: u.department_id || 'general',
           manager_id: u.manager_id || null,
-          manager_ids: Array.isArray(u.manager_ids) ? u.manager_ids : [],
+          manager_ids: managerIds,
           status: u.status || 'offline',
           avatar_url: u.avatar_url || null,
           avatar_updated_at: u.avatar_updated_at || null,
