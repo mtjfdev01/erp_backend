@@ -154,4 +154,7 @@ export class CreateTaskDto {
   @IsOptional()
   @IsString()
   source_message_id?: string;
+
+  @IsOptional()
+  initiative_id?: number | null;
 }

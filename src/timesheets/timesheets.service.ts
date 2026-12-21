@@ -12,6 +12,10 @@ import { UpdateWorkLogDto } from "./dto/update-work-log.dto";
 import { DataScopeService } from "../permissions/data-scope/data-scope.service";
 import { ResolvedDataScope } from "../permissions/data-scope/data-scope.types";
 import { sqlUtcTimestampAsPktDate } from "../utils/pakistan-time.util";
+import { InitiativesService } from "./initiatives.service";
+import { Task } from "../tasks/entities/task.entity";
+import { OperationalQuery } from "../dms/operational_queries/entities/operational-query.entity";
+import { INITIATIVE_TYPE_ONGOING } from "./initiative.constants";
 
 type TimesheetActor = {
   id: number;
@@ -24,7 +28,12 @@ export class TimesheetsService {
   constructor(
     @InjectRepository(WorkLog)
     private readonly workLogRepo: Repository<WorkLog>,
+    @InjectRepository(Task)
+    private readonly taskRepo: Repository<Task>,
+    @InjectRepository(OperationalQuery)
+    private readonly queryRepo: Repository<OperationalQuery>,
     private readonly dataScopeService: DataScopeService,
+    private readonly initiativesService: InitiativesService,
   ) {}
 
   private computeDurationSeconds(startedAt: Date, endedAt: Date): number {
@@ -129,6 +138,97 @@ export class TimesheetsService {
     }
   }
 
+  private optionalId(value: unknown): number | null {
+    if (value == null || value === "") return null;
+    const id = Number(value);
+    if (!Number.isFinite(id) || id <= 0) return null;
+    return id;
+  }
+
+  private async applyWorkLinks(
+    log: WorkLog,
+    dto: {
+      work_scope?: string | null;
+      initiative_id?: number | null;
+      task_id?: number | null;
+      operational_query_id?: number | null;
+    },
+    requireScope: boolean,
+  ): Promise<void> {
+    const touched =
+      dto.work_scope !== undefined ||
+      dto.initiative_id !== undefined ||
+      dto.task_id !== undefined ||
+      dto.operational_query_id !== undefined;
+    if (!touched) {
+      if (requireScope) {
+        throw new BadRequestException(
+          "Select the initiative or system this time was spent on",
+        );
+      }
+      return;
+    }
+
+    const scope = String(dto.work_scope || "").trim();
+    if (scope === "general") {
+      log.work_scope = "general";
+      log.initiative_id = null;
+      log.task_id = null;
+      log.operational_query_id = null;
+      return;
+    }
+
+    const initiativeId = this.optionalId(dto.initiative_id);
+    if (!initiativeId) {
+      throw new BadRequestException(
+        "Select the initiative or system this time was spent on",
+      );
+    }
+    const initiative = await this.initiativesService.assertInitiative(
+      initiativeId,
+    );
+    if (requireScope && initiative.type !== INITIATIVE_TYPE_ONGOING && initiative.status === "Done") {
+      throw new BadRequestException("That initiative is done and cannot take new time");
+    }
+    if (requireScope && initiative.type === INITIATIVE_TYPE_ONGOING && initiative.status === "Retired") {
+      throw new BadRequestException("That system is retired and cannot take new time");
+    }
+    log.work_scope =
+      initiative.type === INITIATIVE_TYPE_ONGOING ? "ongoing" : "new";
+    log.initiative_id = initiativeId;
+
+    if (initiative.type === INITIATIVE_TYPE_ONGOING) {
+      log.task_id = null;
+      const queryId = this.optionalId(dto.operational_query_id);
+      if (queryId) {
+        const query = await this.queryRepo.findOne({
+          where: { id: queryId, is_archived: false },
+        });
+        if (!query) throw new BadRequestException("Query not found");
+        if (Number(query.initiative_id) !== initiativeId) {
+          throw new BadRequestException(
+            "That query does not belong to this system",
+          );
+        }
+      }
+      log.operational_query_id = queryId;
+      return;
+    }
+
+    log.operational_query_id = null;
+    const taskId = this.optionalId(dto.task_id);
+    if (taskId) {
+      const task = await this.taskRepo.findOne({ where: { id: taskId } });
+      if (!task) throw new BadRequestException("Task not found");
+      if (Number(task.initiative_id) !== initiativeId) {
+        throw new BadRequestException(
+          "That task does not belong to this initiative",
+        );
+      }
+    }
+    log.task_id = taskId;
+  }
+
   private normalizeDescription(
     description: string | null | undefined,
   ): string {
@@ -138,6 +238,14 @@ export class TimesheetsService {
       throw new BadRequestException("Description is required");
     }
     return trimmed;
+  }
+
+  private assertTaggedDescription(description: string): void {
+    if (description.trim().length < 15) {
+      throw new BadRequestException(
+        "Write a description of at least 15 characters",
+      );
+    }
   }
 
   async create(dto: CreateWorkLogDto, userId: number): Promise<WorkLog> {
@@ -150,17 +258,25 @@ export class TimesheetsService {
     }
 
     const description = this.normalizeDescription(dto.description);
+    this.assertTaggedDescription(description);
     const duration_seconds = this.computeDurationSeconds(startedAt, endedAt);
+    if (duration_seconds > 12 * 60 * 60) {
+      throw new BadRequestException("One entry cannot be longer than 12 hours");
+    }
 
     const row = this.workLogRepo.create({
       user_id: userId,
       task_id: null,
+      initiative_id: null,
+      work_scope: null,
+      operational_query_id: null,
       description,
       started_at: startedAt,
       ended_at: endedAt,
       duration_seconds,
       created_by: { id: userId } as any,
     });
+    await this.applyWorkLinks(row, dto, true);
 
     return this.workLogRepo.save(row);
   }
@@ -172,7 +288,7 @@ export class TimesheetsService {
   ): Promise<WorkLog> {
     const log = await this.workLogRepo.findOne({
       where: { id, is_archived: false },
-      relations: ["task", "user"],
+      relations: ["task", "user", "initiative", "operational_query"],
     });
     if (!log) throw new NotFoundException(`Work log ${id} not found`);
     this.assertOwned(log, userId);
@@ -181,6 +297,11 @@ export class TimesheetsService {
       log.description = this.normalizeDescription(dto.description);
     } else if (!log.description) {
       throw new BadRequestException("Description is required");
+    }
+    const tagging =
+      dto.work_scope !== undefined || dto.initiative_id !== undefined;
+    if (tagging || log.work_scope) {
+      this.assertTaggedDescription(log.description || "");
     }
 
     if (dto.started_at) {
@@ -202,6 +323,13 @@ export class TimesheetsService {
       log.started_at,
       log.ended_at,
     );
+    if (
+      (tagging || log.work_scope) &&
+      log.duration_seconds > 12 * 60 * 60
+    ) {
+      throw new BadRequestException("One entry cannot be longer than 12 hours");
+    }
+    await this.applyWorkLinks(log, dto, false);
     log.updated_by = { id: userId } as any;
 
     return this.workLogRepo.save(log);
@@ -221,7 +349,7 @@ export class TimesheetsService {
   async findOne(id: number, actor: TimesheetActor): Promise<WorkLog> {
     const log = await this.workLogRepo.findOne({
       where: { id, is_archived: false },
-      relations: ["task", "user"],
+      relations: ["task", "user", "initiative", "operational_query"],
     });
     if (!log) throw new NotFoundException(`Work log ${id} not found`);
     const scope = await this.resolveTimesheetScope({ actor });
@@ -261,6 +389,8 @@ export class TimesheetsService {
       .createQueryBuilder("log")
       .leftJoinAndSelect("log.task", "task")
       .leftJoinAndSelect("log.user", "user")
+      .leftJoinAndSelect("log.initiative", "initiative")
+      .leftJoinAndSelect("log.operational_query", "operational_query")
       .where("log.is_archived = false");
 
     this.applyScopeToLogsQuery(qb, scope);
@@ -399,6 +529,7 @@ export class TimesheetsService {
       .createQueryBuilder("log")
       .leftJoinAndSelect("log.task", "task")
       .leftJoinAndSelect("log.user", "user")
+      .leftJoinAndSelect("log.initiative", "initiative")
       .where("log.is_archived = false");
 
     this.applyScopeToLogsQuery(qb, scope);
@@ -409,6 +540,7 @@ export class TimesheetsService {
       qb.andWhere(
         `(LOWER(COALESCE(log.description, '')) LIKE :q
           OR LOWER(COALESCE(task.title, '')) LIKE :q
+          OR LOWER(COALESCE(initiative.title, '')) LIKE :q
           OR LOWER(COALESCE(user.first_name, '')) LIKE :q
           OR LOWER(COALESCE(user.last_name, '')) LIKE :q
           OR LOWER(COALESCE(user.email, '')) LIKE :q
@@ -432,6 +564,7 @@ export class TimesheetsService {
       .createQueryBuilder("log")
       .leftJoin("log.user", "user")
       .leftJoin("log.task", "task")
+      .leftJoin("log.initiative", "initiative")
       .select("log.user_id", "user_id")
       .addSelect("COUNT(log.id)", "entry_count")
       .addSelect("COALESCE(SUM(log.duration_seconds), 0)", "duration_seconds")
@@ -446,6 +579,7 @@ export class TimesheetsService {
       byQb.andWhere(
         `(LOWER(COALESCE(log.description, '')) LIKE :q
           OR LOWER(COALESCE(task.title, '')) LIKE :q
+          OR LOWER(COALESCE(initiative.title, '')) LIKE :q
           OR LOWER(COALESCE(user.first_name, '')) LIKE :q
           OR LOWER(COALESCE(user.last_name, '')) LIKE :q
           OR LOWER(COALESCE(user.email, '')) LIKE :q

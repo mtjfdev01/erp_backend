@@ -117,6 +117,14 @@ export class OperationalQuery extends BaseEntity {
   @Column({ type: "timestamp", nullable: true, default: null })
   applied_at: Date | null;
 
+  /** Optional link to a Tasking initiative or ongoing system. */
+  @Column({ type: "int", nullable: true, default: null })
+  initiative_id: number | null;
+
+  /** Open query is waiting on an external vendor. */
+  @Column({ type: "boolean", default: false })
+  waiting_on_vendor: boolean;
+
   @OneToMany(() => OperationalQueryActivity, (a) => a.operational_query)
   activities: OperationalQueryActivity[];
 }

@@ -260,4 +260,8 @@ export class Task {
 
   @Column({ type: "varchar", nullable: true })
   source_message_id: string | null;
+
+  /** Optional link to a Tasking initiative. Existing tasks stay unlinked. */
+  @Column({ type: "int", nullable: true, default: null })
+  initiative_id: number | null;
 }

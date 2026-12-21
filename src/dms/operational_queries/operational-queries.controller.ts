@@ -100,6 +100,9 @@ export class OperationalQueriesController {
           pageSize: query.pageSize ? Number(query.pageSize) : undefined,
           search: query.search,
           include_notices: query.include_notices,
+          initiative_id: query.initiative_id || query.system
+            ? Number(query.initiative_id || query.system)
+            : undefined,
         },
         currentUser,
       );

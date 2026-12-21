@@ -174,6 +174,29 @@ export class TasksService implements OnModuleInit {
     private readonly notificationsService: NotificationsService,
   ) {}
 
+  /** Tasks may link only to a new initiative that is not Done. */
+  private async resolveNewInitiativeId(
+    value: unknown,
+  ): Promise<number | null> {
+    if (value == null || value === "") return null;
+    const id = Number(value);
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new BadRequestException("Invalid initiative");
+    }
+    const rows = await this.taskRepo.query(
+      `SELECT id, type, status FROM initiatives WHERE id = $1 AND is_archived = false`,
+      [id],
+    );
+    const row = rows?.[0];
+    if (!row) throw new BadRequestException("Initiative not found");
+    if (row.type !== "new_initiative") {
+      throw new BadRequestException(
+        "Tasks can be linked only to a new initiative",
+      );
+    }
+    return id;
+  }
+
   private normalizeUserIds(ids?: number[] | null): number[] {
     return [
       ...new Set(
@@ -1616,6 +1639,7 @@ export class TasksService implements OnModuleInit {
             : null,
         project_id: dto.project_id || null,
         project_name: dto.project_name || null,
+        initiative_id: await this.resolveNewInitiativeId(dto.initiative_id),
         recurrence_rule: dto.recurrence_rule || null,
         recurrence_next_date:
           dto.task_type === TaskType.RECURRING &&
@@ -4605,6 +4629,10 @@ export class TasksService implements OnModuleInit {
         completed_date: newCompletedDate,
         project_id: dto.project_id ?? task.project_id,
         project_name: dto.project_name ?? task.project_name,
+        initiative_id:
+          dto.initiative_id === undefined
+            ? task.initiative_id
+            : await this.resolveNewInitiativeId(dto.initiative_id),
         assigned_user_ids: Array.isArray(dto.assigned_users)
           ? dto.assigned_users
           : task.assigned_user_ids,

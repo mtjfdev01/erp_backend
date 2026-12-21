@@ -153,4 +153,7 @@ export class UpdateTaskDto {
   @IsOptional()
   @IsBoolean()
   force_complete?: boolean;
+
+  @IsOptional()
+  initiative_id?: number | null;
 }
