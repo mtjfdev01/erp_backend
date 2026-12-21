@@ -13,6 +13,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ChatMessageEntity } from './entities/chat-message.entity';
 import { ConversationEntity } from './entities/conversation.entity';
+import { User } from '../users/user.entity';
 import { CreateChatMessageDto, ReactMessageDto } from './dto/create-message.dto';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { ChatGateway } from './chat.gateway';
@@ -36,19 +37,22 @@ export class ChatService implements OnModuleInit {
 
   async getChatUsers(): Promise<any[]> {
     try {
-      const rawUsers = await this.messageRepo.manager.query(
-        `SELECT u.id, u.name, u.email, u.role, u.status, u.department_id,
-                to_jsonb(u)->>'manager_id' AS manager_id,
-                COALESCE(p.avatar_url, to_jsonb(u)->>'avatar_url') AS avatar_url,
-                p.updated_at AS avatar_updated_at
-         FROM users u
-         LEFT JOIN chat_user_profiles p ON p.user_id = u.id::text
-         ORDER BY u.id ASC`
+      const rawUsers = await this.userRepo.find({
+        select: ['id', 'first_name', 'last_name', 'email', 'role', 'department', 'manager_id'],
+        order: { id: 'ASC' },
+      });
+      const avatarRows = await this.messageRepo.manager.query(
+        'SELECT user_id, avatar_url, updated_at FROM chat_user_profiles',
       );
+      const avatarByUserId = new Map<string, any>(
+        (avatarRows || []).map((row: any) => [String(row.user_id), row]),
+      );
+
       let reportingManagers: any[] = [];
       try {
         reportingManagers = await this.messageRepo.manager.query(
-          `SELECT user_id, array_agg(manager_id ORDER BY manager_id) AS manager_ids
+          `SELECT user_id::text AS user_id,
+                  array_agg(manager_id ORDER BY manager_id) AS manager_ids
            FROM user_managers
            GROUP BY user_id`,
         );
@@ -60,35 +64,35 @@ export class ChatService implements OnModuleInit {
         );
       }
 
-      const managerIdsByUserId = new Map(
+      const managerIdsByUserId = new Map<string, any[]>(
         (reportingManagers || []).map((row: any) => [
           String(row.user_id),
           Array.isArray(row.manager_ids) ? row.manager_ids : [],
-        ]),
+        ] as [string, any[]]),
       );
       return (rawUsers || []).map((u: any) => {
-        const displayName = u.name && u.name.trim() ? u.name.trim() : (u.email ? u.email.split('@')[0] : 'User');
-        const parts = displayName.split(' ');
-        const firstName = parts[0] || displayName;
-        const lastName = parts.slice(1).join(' ') || '';
+        const displayName =
+          [u.first_name, u.last_name].filter(Boolean).join(' ').trim() ||
+          (u.email ? u.email.split('@')[0] : 'User');
         const managerIds = managerIdsByUserId.get(String(u.id)) || [];
         if (u.manager_id && !managerIds.map(String).includes(String(u.manager_id))) {
           managerIds.push(u.manager_id);
         }
+        const avatar = avatarByUserId.get(String(u.id));
         return {
           id: u.id,
           name: displayName,
-          first_name: firstName,
-          last_name: lastName,
+          first_name: u.first_name || displayName,
+          last_name: u.last_name || '',
           email: u.email,
           role: u.role || 'user',
-          department: u.department_id || 'general',
-          department_id: u.department_id || 'general',
+          department: u.department || 'general',
+          department_id: u.department || 'general',
           manager_id: u.manager_id || null,
           manager_ids: managerIds,
-          status: u.status || 'offline',
-          avatar_url: u.avatar_url || null,
-          avatar_updated_at: u.avatar_updated_at || null,
+          status: 'offline',
+          avatar_url: avatar?.avatar_url || null,
+          avatar_updated_at: avatar?.updated_at || null,
           isActive: true,
         };
       });
@@ -135,6 +139,8 @@ export class ChatService implements OnModuleInit {
     private readonly messageRepo: Repository<ChatMessageEntity>,
     @InjectRepository(ConversationEntity)
     private readonly conversationRepo: Repository<ConversationEntity>,
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
     @Inject(forwardRef(() => ChatGateway))
     private readonly chatGateway: ChatGateway,
     private readonly chatPushService: ChatPushService,
