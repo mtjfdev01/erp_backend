@@ -12,6 +12,7 @@ import { ChatSessionController } from './chat-session.controller';
 import { ChatGateway } from './chat.gateway';
 import { ChatJwtGuard } from './guards/chat-jwt.guard';
 import { TasksModule } from '../tasks/tasks.module';
+import { User } from '../users/user.entity';
 
 @Module({
   imports: [
@@ -19,6 +20,7 @@ import { TasksModule } from '../tasks/tasks.module';
       ChatMessageEntity,
       ConversationEntity,
       ChatPushSubscriptionEntity,
+      User,
     ]),
     JwtModule.register({
       secret: process.env.JWT_SECRET || 'your-secret-key',

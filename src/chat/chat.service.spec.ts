@@ -39,6 +39,9 @@ describe('ChatService.linkMessageToTask', () => {
     findOne: jest.fn(),
     save: jest.fn(async (value) => value),
   };
+  const userRepo = {
+    find: jest.fn(),
+  };
   const chatGateway = {
     broadcastConversationUpdate: jest.fn(),
     broadcastNewMessage: jest.fn(),
@@ -51,9 +54,11 @@ describe('ChatService.linkMessageToTask', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     reactionTransactionQueue = Promise.resolve();
+    userRepo.find.mockResolvedValue([]);
     service = new ChatService(
       messageRepo as any,
       conversationRepo as any,
+      userRepo as any,
       chatGateway as any,
       { sendToUser: jest.fn().mockResolvedValue(0) } as any,
     );
@@ -66,14 +71,23 @@ describe('ChatService.linkMessageToTask', () => {
 
   it('returns the saved profile avatar when listing chat users', async () => {
     const avatarUrl = 'data:image/jpeg;base64,profile-photo';
+    userRepo.find.mockResolvedValueOnce([
+      {
+        id: 7,
+        first_name: 'Sam',
+        last_name: 'User',
+        email: 'sam@example.test',
+        role: 'user',
+        department: 'it',
+        manager_id: null,
+      },
+    ]);
     messageRepo.manager.query
       .mockResolvedValueOnce([
         {
-          id: 7,
-          name: 'Sam User',
-          email: 'sam@example.test',
-          manager_id: null,
+          user_id: '7',
           avatar_url: avatarUrl,
+          updated_at: new Date('2026-12-19T00:00:00.000Z'),
         },
       ])
       .mockResolvedValueOnce([
@@ -85,26 +99,38 @@ describe('ChatService.linkMessageToTask', () => {
 
     const users = await service.getChatUsers();
 
-    expect(messageRepo.manager.query).toHaveBeenCalledWith(
-      expect.stringContaining("to_jsonb(u)->>'avatar_url'"),
-    );
+    expect(userRepo.find).toHaveBeenCalledWith({
+      select: ['id', 'first_name', 'last_name', 'email', 'role', 'department', 'manager_id'],
+      order: { id: 'ASC' },
+    });
     expect(messageRepo.manager.query).toHaveBeenCalledWith(
       expect.stringContaining('FROM user_managers'),
     );
     expect(users[0].avatar_url).toBe(avatarUrl);
     expect(users[0].manager_ids).toEqual([3, 4]);
+    expect(users[0].name).toBe('Sam User');
+    expect(users[0].department).toBe('it');
   });
 
   it('still returns users when the optional multi-manager relationship table is unavailable', async () => {
     const avatarUrl = 'data:image/jpeg;base64,profile-photo';
+    userRepo.find.mockResolvedValueOnce([
+      {
+        id: 7,
+        first_name: 'Sam',
+        last_name: 'User',
+        email: 'sam@example.test',
+        role: 'user',
+        department: 'it',
+        manager_id: 3,
+      },
+    ]);
     messageRepo.manager.query
       .mockResolvedValueOnce([
         {
-          id: 7,
-          name: 'Sam User',
-          email: 'sam@example.test',
-          manager_id: 3,
+          user_id: '7',
           avatar_url: avatarUrl,
+          updated_at: new Date('2026-12-19T00:00:00.000Z'),
         },
       ])
       .mockRejectedValueOnce(new Error('relation "user_managers" does not exist'));
@@ -117,7 +143,7 @@ describe('ChatService.linkMessageToTask', () => {
   });
 
   it('surfaces user-directory database failures instead of returning a stale-capable empty result', async () => {
-    messageRepo.manager.query.mockRejectedValue(new Error('database unavailable'));
+    userRepo.find.mockRejectedValue(new Error('database unavailable'));
 
     await expect(service.getChatUsers()).rejects.toThrow('Could not fetch chat users.');
   });
