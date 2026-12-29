@@ -384,6 +384,7 @@ export class AidAuditService {
           sts: [
             AidApplicationStatus.MANAGER_REVIEW,
             AidApplicationStatus.VERIFICATION_COMPLETED,
+            AidApplicationStatus.DOCTOR_REVIEW_REQUIRED,
           ],
         });
         break;

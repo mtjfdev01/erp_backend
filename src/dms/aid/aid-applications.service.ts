@@ -15,7 +15,12 @@ import {
   excludeHealthAidApplications,
   isHealthAidApplication,
   isProgramDepartmentUser,
+  canSkipHealthVerificationAssignment,
+  HEALTH_ASSIGNMENT_SKIPPED_FLAG,
+  isHealthAssignmentSkipped,
+  isHealthDepartmentUser,
 } from "./aid-program-scope";
+import { AidDisbursementsService } from "./aid-disbursements.service";
 import { UsersService } from "../../users/users.service";
 import { S3StorageService } from "../../utils/storage/s3-storage.service";
 import {
@@ -136,6 +141,7 @@ export class AidApplicationsService {
     private readonly dataScopeService: DataScopeService,
     private readonly s3: S3StorageService,
     private readonly aidAudit: AidAuditService,
+    private readonly disbursementsService: AidDisbursementsService,
   ) {}
 
   /**
@@ -161,15 +167,54 @@ export class AidApplicationsService {
     qb: ReturnType<Repository<AidApplication>["createQueryBuilder"]>,
     scope: ResolvedDataScope | null,
     paramKey = "aidVerifyScopeUserIds",
+    includeUnassignedHealthDoctorReview = false,
   ): void {
     if (!scope) return;
     if (scope.bypass || scope.type === "org" || scope.allowedUserIds == null) {
       return;
     }
-    this.dataScopeService.applyUserIdsFilter(qb, scope.allowedUserIds, {
-      columns: ["a.assigned_to_user_id"],
-      paramKey,
-    });
+    if (!includeUnassignedHealthDoctorReview) {
+      this.dataScopeService.applyUserIdsFilter(qb, scope.allowedUserIds, {
+        columns: ["a.assigned_to_user_id"],
+        paramKey,
+      });
+      return;
+    }
+    const ids = Array.isArray(scope.allowedUserIds)
+      ? scope.allowedUserIds
+      : [];
+    qb.andWhere(
+      `(
+        a.assigned_to_user_id IN (:...${paramKey})
+        OR (
+          a.requested_aid_type = :healthDoctorReviewType
+          AND COALESCE(a.verification_checklist->>'${HEALTH_ASSIGNMENT_SKIPPED_FLAG}', 'false') = 'true'
+          AND a.status IN (:...healthDoctorReviewStatuses)
+        )
+      )`,
+      {
+        [paramKey]: ids.length ? ids : [-1],
+        healthDoctorReviewType: AidRequestType.HEALTH,
+        healthDoctorReviewStatuses: [
+          AidApplicationStatus.DOCTOR_REVIEW_REQUIRED,
+          AidApplicationStatus.MANAGER_REVIEW,
+        ],
+      },
+    );
+  }
+
+  /** Unassigned Health cases stay off Verification Process unless the doctor is reviewing them. */
+  private excludeHealthAssignmentSkipped(
+    qb: ReturnType<Repository<AidApplication>["createQueryBuilder"]>,
+  ): void {
+    qb.andWhere(
+      `COALESCE(a.verification_checklist->>'${HEALTH_ASSIGNMENT_SKIPPED_FLAG}', 'false') <> 'true'`,
+    );
+  }
+
+  private async canReviewHealthDoctorCases(user?: User | null): Promise<boolean> {
+    if (!user) return false;
+    return this.isHealthDepartmentManager(user ?? undefined);
   }
 
   private async safeAudit(params: {
@@ -197,6 +242,36 @@ export class AidApplicationsService {
       performedByUserId: aidAuditUserId(params.user?.id),
       metadata: params.metadata ?? null,
     });
+  }
+
+  private async healthAppAssignedToProgramUser(
+    app: AidApplication,
+  ): Promise<boolean> {
+    const assignee =
+      app.assigned_to ||
+      (app.assigned_to_user_id
+        ? await this.usersService.findOne(app.assigned_to_user_id).catch(() => null)
+        : null);
+    return (
+      String(assignee?.department || "").toLowerCase() === Department.PROGRAM
+    );
+  }
+
+  private async isHealthDepartmentManager(user?: User): Promise<boolean> {
+    if (!user?.id) return false;
+    if (Number(user.id) === -1) return true;
+    if (
+      await this.permissionsService.hasPermission(Number(user.id), "super_admin")
+    ) {
+      return true;
+    }
+    if (!isHealthDepartmentUser(user)) return false;
+    const role = String(user.role || "").toLowerCase();
+    return (
+      role === "manager" ||
+      role === "assistant_manager" ||
+      role === "dept_head"
+    );
   }
 
   /** Program manager in Program dept (or super admin) — can skip/forward to CEO. */
@@ -700,6 +775,120 @@ export class AidApplicationsService {
     };
   }
 
+  /** Closed CEO / case outcome for Preview CEO Recommendation. */
+  private previewDecisionFromCeoOutcome(app: AidApplication): string | null {
+    const status = String(app.status || "").toLowerCase();
+    const ceo = String(app.ceo_approval_status || "").toLowerCase();
+    if (ceo === AidCeoApprovalStatus.REJECTED || status === AidApplicationStatus.REJECTED) {
+      return "not_recommend";
+    }
+    if (
+      ceo === AidCeoApprovalStatus.APPROVED ||
+      status === AidApplicationStatus.SUCCESSFUL ||
+      status === AidApplicationStatus.DELIVERED
+    ) {
+      return "recommend";
+    }
+    return null;
+  }
+
+  private previewApprovalUiDecision(raw: unknown): string {
+    const d = String(raw || "")
+      .trim()
+      .toLowerCase();
+    if (!d) return "";
+    if (
+      d === "not_recommend" ||
+      d === "reject" ||
+      d === "rejected" ||
+      d === "re_investigate"
+    ) {
+      return "not_recommend";
+    }
+    if (
+      d === "recommend" ||
+      d === "approved" ||
+      d === "approved_with_changes" ||
+      d === "approve_as_requested"
+    ) {
+      return "recommend";
+    }
+    return "";
+  }
+
+  /**
+   * Keep Preview CEO Recommendation aligned with the closed case outcome.
+   * Returns true when preview_approval was rewritten.
+   */
+  private syncPreviewApprovalWithCeoOutcome(app: AidApplication): boolean {
+    const finalDecision = this.previewDecisionFromCeoOutcome(app);
+    if (!finalDecision) return false;
+    const prev =
+      app.preview_approval && typeof app.preview_approval === "object"
+        ? (app.preview_approval as Record<string, unknown>)
+        : {};
+    const current = this.previewApprovalUiDecision(prev.decision);
+    const rec = (app.investigation_recommendation || {}) as Record<
+      string,
+      unknown
+    >;
+    const closedRemarks =
+      String(prev.remarks || "").trim() ||
+      String(rec.remarks || "").trim() ||
+      String(app.ceo_rejection_reason || "").trim() ||
+      null;
+    const alreadyAligned =
+      current === finalDecision &&
+      prev.locked === true &&
+      (finalDecision !== "not_recommend" ||
+        String(prev.remarks || "").trim().length > 0);
+    if (alreadyAligned) return false;
+
+    const decidedAt =
+      app.ceo_decided_at instanceof Date
+        ? app.ceo_decided_at.toISOString()
+        : app.ceo_decided_at
+          ? String(app.ceo_decided_at)
+          : new Date().toISOString();
+
+    if (finalDecision === "not_recommend") {
+      app.preview_approval = {
+        ...prev,
+        decision: "not_recommend",
+        remarks: closedRemarks,
+        ration_options: [],
+        amount: null,
+        approved_amount: null,
+        approved_support: null,
+        period_months: null,
+        locked: true,
+        locked_at: decidedAt,
+        updated_at: new Date().toISOString(),
+      };
+      return true;
+    }
+
+    app.preview_approval = {
+      ...prev,
+      decision: current === "recommend" ? prev.decision || "recommend" : "recommend",
+      remarks:
+        String(prev.remarks || "").trim() ||
+        String(rec.remarks || "").trim() ||
+        null,
+      ration_options: Array.isArray(prev.ration_options)
+        ? prev.ration_options
+        : Array.isArray(rec.ration_options)
+          ? rec.ration_options
+          : [],
+      amount: prev.amount ?? rec.amount ?? null,
+      approved_amount: prev.approved_amount ?? rec.amount ?? null,
+      locked: true,
+      locked_at: prev.locked_at || decidedAt,
+      updated_at: new Date().toISOString(),
+    };
+    return true;
+  }
+
   /**
    * Reassign case owner (non-draft): approve_draft capability or super admin.
    * Investigators with only verification update must not reassign.
@@ -1107,6 +1296,10 @@ export class AidApplicationsService {
     });
     const saved = await this.appRepo.save(row);
 
+    if (isHealthAidApplication(saved.requested_aid_type)) {
+      await this.promoteHealthApplicationOnCreate(saved, missingDocs, user);
+    }
+
     for (const fm of dto.family_members || []) {
       if (!fm?.relation_type) continue;
       const hasPerson =
@@ -1150,6 +1343,42 @@ export class AidApplicationsService {
   }
 
   /**
+   * Health program applications skip Drafts and enter Applications immediately.
+   * No investigator is assigned, so verification is not started.
+   */
+  private async promoteHealthApplicationOnCreate(
+    app: AidApplication,
+    missingDocs: string[],
+    user?: User,
+  ) {
+    const now = new Date();
+    app.considered_at = now;
+    app.submitted_at = now;
+    app.assigned_to_user_id = null;
+    app.ceo_approval_status = AidCeoApprovalStatus.NOT_REQUIRED;
+    app.status = missingDocs.length
+      ? AidApplicationStatus.INCOMPLETE_DOCS
+      : AidApplicationStatus.DOCTOR_REVIEW_REQUIRED;
+    app.verification_checklist = {
+      [HEALTH_ASSIGNMENT_SKIPPED_FLAG]: true,
+      _assignment_skipped_at: now.toISOString(),
+      _assignment_skipped_by_id: user?.id ?? null,
+      _direct_application: true,
+    };
+    app.investigation_recommendation = {
+      decision: null,
+      amount: null,
+      period_months: null,
+      remarks: "Awaiting doctor recommendation",
+      found_monthly_income: null,
+      ration_options: [],
+      submitted_by_role: "health_direct_intake",
+    };
+    await this.ensureProgramApplicationNo(app);
+    await this.appRepo.save(app);
+  }
+
+  /**
    * Pipeline stage for data-entry board (maps to AidApplicationStatus).
    */
   private applyStageFilter(
@@ -1182,7 +1411,13 @@ export class AidApplicationsService {
           sts: [
             AidApplicationStatus.MANAGER_REVIEW,
             AidApplicationStatus.VERIFICATION_COMPLETED,
+            AidApplicationStatus.DOCTOR_REVIEW_REQUIRED,
           ],
+        });
+        break;
+      case "doctor_review":
+        qb.andWhere("a.status = :st", {
+          st: AidApplicationStatus.DOCTOR_REVIEW_REQUIRED,
         });
         break;
       case "pending_approval":
@@ -1309,6 +1544,8 @@ export class AidApplicationsService {
       case AidApplicationStatus.VERIFICATION_COMPLETED:
       case AidApplicationStatus.MANAGER_REVIEW:
         return "manager_review";
+      case AidApplicationStatus.DOCTOR_REVIEW_REQUIRED:
+        return "manager_review";
       case AidApplicationStatus.MEAL_APPROVAL_REQUIRED:
         return "meal_approval";
       case AidApplicationStatus.CEO_APPROVAL_REQUIRED:
@@ -1333,6 +1570,7 @@ export class AidApplicationsService {
     },
     verificationScope?: ResolvedDataScope | null,
     hideHealth = false,
+    includeHealthDoctorReview = false,
   ) {
     const base = () => {
       const qb = this.appRepo
@@ -1348,7 +1586,11 @@ export class AidApplicationsService {
         qb,
         verificationScope ?? null,
         "aidVerifyStageScopeUserIds",
+        includeHealthDoctorReview,
       );
+      if (!includeHealthDoctorReview) {
+        this.excludeHealthAssignmentSkipped(qb);
+      }
       return qb;
     };
 
@@ -1571,8 +1813,19 @@ export class AidApplicationsService {
     const verificationScope = isVerificationBoard
       ? await this.resolveVerificationDataScope(user)
       : null;
+    const includeHealthDoctorReview = isVerificationBoard
+      ? await this.canReviewHealthDoctorCases(user)
+      : false;
     if (isVerificationBoard) {
-      this.applyVerificationAssigneeScope(qb, verificationScope);
+      this.applyVerificationAssigneeScope(
+        qb,
+        verificationScope,
+        "aidVerifyScopeUserIds",
+        includeHealthDoctorReview,
+      );
+      if (!includeHealthDoctorReview) {
+        this.excludeHealthAssignmentSkipped(qb);
+      }
     }
 
     if (params.queue === "approvals") {
@@ -1596,21 +1849,30 @@ export class AidApplicationsService {
         qb.andWhere("a.status = :status", { status: params.status });
       }
     } else if (isDraftsBoard) {
-      // Drafts + Incomplete Docs (missing attachments flagged at intake)
+      // Drafts + Incomplete Docs. Health applications skip this board once submitted.
       qb.andWhere("a.status IN (:...draftLike)", {
         draftLike: [
           AidApplicationStatus.DRAFT,
           AidApplicationStatus.INCOMPLETE_DOCS,
         ],
       });
+      qb.andWhere(
+        "NOT (a.requested_aid_type = :healthDraftSkip AND a.submitted_at IS NOT NULL)",
+        { healthDraftSkip: AidRequestType.HEALTH },
+      );
     } else if (isEntryBoard) {
-      // Registration board: live applications only (not drafts / incomplete docs)
-      qb.andWhere("a.status NOT IN (:...hideDraftLike)", {
-        hideDraftLike: [
-          AidApplicationStatus.DRAFT,
-          AidApplicationStatus.INCOMPLETE_DOCS,
-        ],
-      });
+      // Registration board: live applications. Health incomplete docs stay here after direct intake.
+      qb.andWhere(
+        `(a.status NOT IN (:...hideDraftLike) OR (a.requested_aid_type = :healthEntry AND a.submitted_at IS NOT NULL AND a.status = :healthIncompleteDocs))`,
+        {
+          hideDraftLike: [
+            AidApplicationStatus.DRAFT,
+            AidApplicationStatus.INCOMPLETE_DOCS,
+          ],
+          healthEntry: AidRequestType.HEALTH,
+          healthIncompleteDocs: AidApplicationStatus.INCOMPLETE_DOCS,
+        },
+      );
       if (params.stage) {
         this.applyStageFilter(qb, params.stage);
       } else if (params.status) {
@@ -1671,6 +1933,7 @@ export class AidApplicationsService {
       params,
       isVerificationBoard ? verificationScope : null,
       hideHealth,
+      includeHealthDoctorReview,
     );
 
     const districtRows = await this.appRepo
@@ -1704,6 +1967,7 @@ export class AidApplicationsService {
         "beneficiary",
         "writer",
         "household",
+        "household.head_person",
         "assigned_to",
         "verified_by",
         "ceo_decided_by",
@@ -1715,13 +1979,18 @@ export class AidApplicationsService {
     if (!app) throw new NotFoundException(`Application #${id} not found`);
     if (
       (await this.programDepartmentHidesHealth(user)) &&
-      isHealthAidApplication(app.requested_aid_type)
+      isHealthAidApplication(app.requested_aid_type) &&
+      !(await this.healthAppAssignedToProgramUser(app))
     ) {
       throw new NotFoundException(`Application #${id} not found`);
     }
 
     // Heal: MEAL Preview already locked but status not advanced to CEO.
     if (await this.advanceLockedMealToCeoIfNeeded(app, undefined, { via: "findOne_heal" })) {
+      await this.appRepo.save(app);
+    }
+    // Heal: Preview CEO Recommendation still shows an older locked decision.
+    if (this.syncPreviewApprovalWithCeoOutcome(app)) {
       await this.appRepo.save(app);
     }
 
@@ -2411,10 +2680,18 @@ export class AidApplicationsService {
         /* Program manager overrides investigator reject (old flow) */
       } else if (
         app.status === AidApplicationStatus.MANAGER_REVIEW ||
-        app.status === AidApplicationStatus.VERIFICATION_COMPLETED
+        app.status === AidApplicationStatus.VERIFICATION_COMPLETED ||
+        app.status === AidApplicationStatus.DOCTOR_REVIEW_REQUIRED ||
+        (app.status === AidApplicationStatus.SUBMITTED &&
+          isHealthAssignmentSkipped(app.verification_checklist))
       ) {
         if (await this.isProgramDepartmentManager(user)) {
           /* Program manager recommendation after field process */
+        } else if (
+          isHealthAssignmentSkipped(app.verification_checklist) &&
+          (await this.isHealthDepartmentManager(user))
+        ) {
+          /* Health manager recommendation when verification was skipped */
         } else {
           await this.assertCanAssignApplication(user);
         }
@@ -2980,10 +3257,14 @@ export class AidApplicationsService {
     }
 
     const assigneeId = Number(dto?.assigned_to_user_id);
-    if (!Number.isFinite(assigneeId) || assigneeId <= 0) {
-      throw new BadRequestException(
-        "assigned_to_user_id is required (program or health department user)",
-      );
+    const hasAssignee = Number.isFinite(assigneeId) && assigneeId > 0;
+    if (!hasAssignee) {
+      if (!canSkipHealthVerificationAssignment(user, app.requested_aid_type)) {
+        throw new BadRequestException(
+          "assigned_to_user_id is required (program or health department user)",
+        );
+      }
+      return this.considerHealthWithoutVerification(app, user);
     }
     const assignee = await this.usersService.findOne(assigneeId);
     const assigneeDept = String(assignee.department || "").toLowerCase();
@@ -3045,6 +3326,89 @@ export class AidApplicationsService {
       },
     });
     return this.findOne(id);
+  }
+
+  /**
+   * Health-only: consider a draft with no investigator.
+   * Issues the application number and leaves verification unstarted.
+   */
+  private async considerHealthWithoutVerification(
+    app: AidApplication,
+    user?: User,
+  ) {
+    const prevStatus = app.status;
+    const prevAssignee = app.assigned_to_user_id;
+    const prevAppNo = app.application_no;
+    const prevConsideredAt = app.considered_at;
+    const considerationDate = new Date();
+
+    app.assigned_to_user_id = null;
+    app.status = AidApplicationStatus.DOCTOR_REVIEW_REQUIRED;
+    app.ceo_approval_status = AidCeoApprovalStatus.NOT_REQUIRED;
+    app.considered_at = considerationDate;
+    if (!app.submitted_at) {
+      app.submitted_at = considerationDate;
+    }
+    app.investigation_recommendation = {
+      decision: null,
+      amount: null,
+      period_months: null,
+      remarks: "Awaiting doctor recommendation",
+      found_monthly_income: null,
+      ration_options: [],
+      submitted_by_role: "health_consider_skip",
+    };
+    app.verification_checklist = {
+      ...(app.verification_checklist &&
+      typeof app.verification_checklist === "object"
+        ? app.verification_checklist
+        : {}),
+      [HEALTH_ASSIGNMENT_SKIPPED_FLAG]: true,
+      _assignment_skipped_at: considerationDate.toISOString(),
+      _assignment_skipped_by_id: user?.id ?? null,
+    };
+    app.updated_by = user || null;
+    const assignedNo = await this.ensureProgramApplicationNo(app);
+    await this.appRepo.save(app);
+    await this.safeAudit({
+      app,
+      action: AID_AUDIT_ACTIONS.DRAFT_APPROVED,
+      user,
+      changes: [
+        ...buildAidStatusChange(prevStatus, app.status),
+        {
+          field: "assigned_to_user_id",
+          old_value: serializeAidAuditValue(prevAssignee),
+          new_value: null,
+        },
+        {
+          field: "considered_at",
+          old_value: serializeAidAuditValue(prevConsideredAt),
+          new_value: serializeAidAuditValue(app.considered_at),
+        },
+        {
+          field: "assignment_skipped_at_consideration",
+          old_value: null,
+          new_value: true,
+        },
+        ...(assignedNo
+          ? [
+              {
+                field: "application_no",
+                old_value: serializeAidAuditValue(prevAppNo),
+                new_value: serializeAidAuditValue(app.application_no),
+              },
+            ]
+          : []),
+      ],
+      metadata: {
+        requested_aid_type: app.requested_aid_type,
+        application_no: app.application_no,
+        considered_at: app.considered_at,
+        assignment_skipped_at_consideration: true,
+      },
+    });
+    return this.findOne(app.id);
   }
 
   /**
@@ -3779,16 +4143,19 @@ export class AidApplicationsService {
     dto: ManagerForwardAidApplicationDto,
     user?: User,
   ) {
-    if (!(await this.isProgramDepartmentManager(user))) {
-      throw new ForbiddenException(
-        "Only a Program department manager can forward to MEAL",
-      );
-    }
     const app = await this.appRepo.findOne({
       where: { id, is_archived: false },
       relations: ["beneficiary"],
     });
     if (!app) throw new NotFoundException(`Application #${id} not found`);
+    if (isHealthAssignmentSkipped(app.verification_checklist)) {
+      return this.healthManagerCloseSkippedCase(app, dto, user);
+    }
+    if (!(await this.isProgramDepartmentManager(user))) {
+      throw new ForbiddenException(
+        "Only a Program department manager can forward to MEAL",
+      );
+    }
     if (app.ceo_approval_status === AidCeoApprovalStatus.REJECTED) {
       throw new BadRequestException(
         "Application was rejected by CEO and cannot be forwarded",
@@ -3890,6 +4257,118 @@ export class AidApplicationsService {
       metadata: { manager_override: overridden },
     });
     return this.findOne(id);
+  }
+
+  /**
+   * Health skip path: manager recommendation closes the case.
+   * Recommend → successful + disbursed. Not recommend → rejected. No CEO.
+   */
+  private async healthManagerCloseSkippedCase(
+    app: AidApplication,
+    dto: ManagerForwardAidApplicationDto,
+    user?: User,
+  ) {
+    if (!(await this.isHealthDepartmentManager(user))) {
+      throw new ForbiddenException(
+        "Only a Health department manager can close this Health application",
+      );
+    }
+    if (
+      app.status !== AidApplicationStatus.DOCTOR_REVIEW_REQUIRED &&
+      app.status !== AidApplicationStatus.MANAGER_REVIEW &&
+      app.status !== AidApplicationStatus.SUBMITTED
+    ) {
+      throw new BadRequestException(
+        "Only skipped Health applications awaiting doctor review can be closed",
+      );
+    }
+
+    const prev = (app.investigation_recommendation ||
+      {}) as Record<string, unknown>;
+    const incoming = dto.recommendation;
+    const recNorm = this.assertRecommendationValid(
+      incoming || {
+        decision: prev.decision as InvestigationRecommendationDto["decision"],
+        amount: (prev.amount as number | null) ?? null,
+        period_months: (prev.period_months as number | null) ?? null,
+        remarks: (prev.remarks as string | null) ?? null,
+        found_monthly_income:
+          (prev.found_monthly_income as number | null) ?? null,
+        ration_options: Array.isArray(prev.ration_options)
+          ? (prev.ration_options as InvestigationRecommendationDto["ration_options"])
+          : undefined,
+      },
+      "Recommendation",
+    );
+
+    const prevStatus = app.status;
+    const managerSnapshot = {
+      decision: recNorm.decision,
+      amount: recNorm.amount,
+      period_months: recNorm.period_months,
+      remarks: recNorm.remarks,
+      found_monthly_income: recNorm.found_monthly_income,
+      ration_options: recNorm.ration_options,
+    };
+    app.investigation_recommendation = {
+      ...prev,
+      ...managerSnapshot,
+      manager_recommendation: managerSnapshot,
+      manager_forwarded_at: new Date().toISOString(),
+      manager_forwarded_by_id: user?.id ?? null,
+      submitted_by_role: "health_manager",
+      health_skip_closed: true,
+    };
+    app.updated_by = user || null;
+
+    if (recNorm.decision === "not_recommend") {
+      app.status = AidApplicationStatus.REJECTED;
+      app.rejection_reason =
+        recNorm.remarks || "Not recommended by Health manager";
+      app.ceo_approval_status = AidCeoApprovalStatus.NOT_REQUIRED;
+    } else {
+      app.status = AidApplicationStatus.SUCCESSFUL;
+      app.ceo_approval_status = AidCeoApprovalStatus.APPROVED;
+      app.ceo_decided_at = new Date();
+      app.ceo_decided_by_id = user?.id ?? null;
+      app.delivery_status = AidDeliveryStatus.PENDING;
+    }
+
+    await this.appRepo.save(app);
+    if (app.status === AidApplicationStatus.SUCCESSFUL) {
+      await this.disbursementsService.closeSkippedHealthAsDisbursed(
+        app.id,
+        user,
+      );
+      const closed = await this.appRepo.findOne({
+        where: { id: app.id, is_archived: false },
+      });
+      if (closed) {
+        app.status = closed.status;
+        app.delivery_status = closed.delivery_status;
+      }
+    }
+    await this.safeAudit({
+      app,
+      action:
+        app.status === AidApplicationStatus.REJECTED
+          ? AID_AUDIT_ACTIONS.REJECTED
+          : AID_AUDIT_ACTIONS.CEO_DECIDED,
+      user,
+      changes: [
+        ...buildAidStatusChange(prevStatus, app.status),
+        {
+          field: "recommendation.decision",
+          old_value: serializeAidAuditValue(prev.decision ?? null),
+          new_value: serializeAidAuditValue(recNorm.decision),
+        },
+      ],
+      metadata: {
+        health_skip_closed: true,
+        ceo_skipped: true,
+      },
+    });
+    return this.findOne(app.id);
   }
 
   /**
@@ -4066,6 +4545,7 @@ export class AidApplicationsService {
       app.status = AidApplicationStatus.REJECTED;
       app.rejection_reason = reason;
     }
+    this.syncPreviewApprovalWithCeoOutcome(app);
     await this.appRepo.save(app);
     await this.safeAudit({
       app,
@@ -4320,6 +4800,50 @@ export class AidApplicationsService {
     return saved;
   }
 
+  async setOutcomeCallMade(
+    id: number,
+    outcomeCallMade: boolean,
+    user?: User,
+  ) {
+    const app = await this.appRepo.findOne({
+      where: { id, is_archived: false },
+    });
+    if (!app) throw new NotFoundException(`Application #${id} not found`);
+    const status = String(app.status || "").toLowerCase();
+    if (
+      ![
+        AidApplicationStatus.SUCCESSFUL,
+        AidApplicationStatus.DELIVERED,
+        AidApplicationStatus.REJECTED,
+      ].includes(app.status)
+    ) {
+      throw new BadRequestException(
+        "Outcome call can be recorded only after the application is approved or not approved",
+      );
+    }
+    const next = !!outcomeCallMade;
+    const prev = !!app.outcome_call_made;
+    app.outcome_call_made = next;
+    app.outcome_call_made_at = next ? new Date() : null;
+    app.outcome_call_made_by_id = next ? user?.id ?? null : null;
+    app.updated_by = user || null;
+    await this.appRepo.save(app);
+    await this.safeAudit({
+      app,
+      action: AID_AUDIT_ACTIONS.OUTCOME_CALL_SET,
+      user,
+      changes: [
+        {
+          field: "outcome_call_made",
+          old_value: serializeAidAuditValue(prev),
+          new_value: serializeAidAuditValue(next),
+        },
+      ],
+      metadata: { status },
+    });
+    return this.findOne(id, user);
+  }
+
   private normalizeMissingDocuments(raw: unknown): string[] {
     if (!Array.isArray(raw)) return [];
     const out: string[] = [];
@@ -4365,9 +4889,16 @@ export class AidApplicationsService {
       app.status === AidApplicationStatus.INCOMPLETE_DOCS
     ) {
       // All missing keys cleared — restore pipeline status (do not leave stuck Incomplete Docs)
-      app.status = app.submitted_at
-        ? AidApplicationStatus.UNDER_REVIEW
-        : AidApplicationStatus.DRAFT;
+      if (
+        isHealthAidApplication(app.requested_aid_type) &&
+        isHealthAssignmentSkipped(app.verification_checklist)
+      ) {
+        app.status = AidApplicationStatus.DOCTOR_REVIEW_REQUIRED;
+      } else {
+        app.status = app.submitted_at
+          ? AidApplicationStatus.UNDER_REVIEW
+          : AidApplicationStatus.DRAFT;
+      }
     }
   }
 

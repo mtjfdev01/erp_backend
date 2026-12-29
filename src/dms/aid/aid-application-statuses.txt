@@ -8,6 +8,7 @@ submitted                 Submitted; waiting for verification.
 under_review              Under field investigation / verification.
 verification_completed    Investigation done; waiting for Program Manager.
 manager_review            Awaiting Program Manager recommendation.
+doctor_review_required    Awaiting doctor (Health manager) recommendation.
 meal_approval_required    Awaiting MEAL approval.
 ceo_approval_required     Awaiting CEO approval.
 successful                Approved by CEO.

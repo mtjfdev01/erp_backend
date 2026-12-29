@@ -179,6 +179,11 @@ export enum AidApplicationStatus {
   VERIFICATION_COMPLETED = "verification_completed",
   /** Investigator submitted — awaiting Program manager review. */
   MANAGER_REVIEW = "manager_review",
+  /**
+   * Health application added without verification.
+   * Awaiting Health manager (doctor) recommendation.
+   */
+  DOCTOR_REVIEW_REQUIRED = "doctor_review_required",
   REJECTED = "rejected",
   /**
    * Verification stopped — beneficiary / case is outside the service area.
@@ -225,6 +230,8 @@ export enum AidAttachmentContext {
   OTHERS = "others",
   ZAKAT = "zakat",
   CONSENT = "consent",
+  /** Ongoing doctor prescriptions / treatment receipts on Health intake */
+  HEALTH_PRESCRIPTION = "health_prescription",
   /** Disbursement proof uploads */
   DISBURSEMENT_HANDOVER = "disbursement_handover",
   DISBURSEMENT_RECEIPT = "disbursement_receipt",

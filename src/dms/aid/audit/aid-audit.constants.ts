@@ -22,6 +22,7 @@ export const AID_AUDIT_ACTIONS = {
   ATTACHMENT_DELETED: "attachment_deleted",
   ATTACHMENT_MISSING_SET: "attachment_missing_set",
   MISSING_DOCS_SET: "missing_docs_set",
+  OUTCOME_CALL_SET: "outcome_call_set",
   ARCHIVED: "archived",
   LEAKAGE_OVERRIDE: "leakage_override",
 } as const;

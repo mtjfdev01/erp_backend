@@ -272,4 +272,14 @@ export class AidApplication extends BaseEntity {
   /** Set when a program manager Considers the draft/incomplete application. */
   @Column({ type: "timestamptz", nullable: true, default: null })
   considered_at: Date | null;
+
+  /** Staff called the applicant to inform them of approved / not approved. */
+  @Column({ type: "boolean", default: false })
+  outcome_call_made: boolean;
+
+  @Column({ type: "timestamptz", nullable: true, default: null })
+  outcome_call_made_at: Date | null;
+
+  @Column({ type: "int", nullable: true, default: null })
+  outcome_call_made_by_id: number | null;
 }

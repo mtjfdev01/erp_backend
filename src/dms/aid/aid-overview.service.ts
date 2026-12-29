@@ -48,6 +48,7 @@ const OPEN_STATUSES = new Set<string>([
   AidApplicationStatus.UNDER_REVIEW,
   AidApplicationStatus.VERIFICATION_COMPLETED,
   AidApplicationStatus.MANAGER_REVIEW,
+  AidApplicationStatus.DOCTOR_REVIEW_REQUIRED,
   AidApplicationStatus.MEAL_APPROVAL_REQUIRED,
   AidApplicationStatus.CEO_APPROVAL_REQUIRED,
   AidApplicationStatus.SUCCESSFUL,

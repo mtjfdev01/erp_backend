@@ -49,6 +49,7 @@ import {
   RejectAidApplicationDto,
   SetAidAttachmentMissingDto,
   SetAidMissingDocumentsDto,
+  SetAidOutcomeCallDto,
   CompleteVerificationAidApplicationDto,
   UpdateAidApplicationDto,
   UpdateMealReviewDto,
@@ -77,7 +78,10 @@ export class AidApplicationsController {
     const data = await this.applicationsService.create(dto, req?.user);
     return res.status(HttpStatus.CREATED).json({
       success: true,
-      message: "Application saved as draft",
+      message:
+        data?.requested_aid_type === "health" && data?.submitted_at
+          ? "Health application saved"
+          : "Application saved as draft",
       data,
     });
   }
@@ -283,6 +287,28 @@ export class AidApplicationsController {
     });
   }
 
+  @Patch(":id/outcome-call")
+  @RequiredPermissions([...AID_APPLICATIONS_UPDATE_GUARD])
+  async setOutcomeCall(
+    @Param("id") id: string,
+    @Body() dto: SetAidOutcomeCallDto,
+    @Req() req: any,
+    @Res() res: Response,
+  ) {
+    const data = await this.applicationsService.setOutcomeCallMade(
+      Number(id),
+      !!dto?.outcome_call_made,
+      req?.user,
+    );
+    return res.status(HttpStatus.OK).json({
+      success: true,
+      message: dto?.outcome_call_made
+        ? "Outcome call marked as made"
+        : "Outcome call marked as not made",
+      data,
+    });
+  }
+
   /** Selection lookup — authenticated only (no module permissions), same as /users/lookup. */
   @Get("lookup")
   async lookup(
@@ -414,8 +440,9 @@ export class AidApplicationsController {
     );
     return res.status(HttpStatus.OK).json({
       success: true,
-      message:
-        "Draft approved and assigned — application submitted for verification",
+      message: data?.assigned_to_user_id
+        ? "Draft approved and assigned — application submitted for verification"
+        : "Draft considered — sent to Health manager without verification",
       data,
     });
   }
@@ -589,7 +616,12 @@ export class AidApplicationsController {
     );
     return res.status(HttpStatus.OK).json({
       success: true,
-      message: "Forwarded for MEAL approval",
+      message:
+        data?.investigation_recommendation?.health_skip_closed
+          ? data?.status === "rejected"
+            ? "Health application closed as not approved"
+            : "Health application approved by doctor"
+          : "Forwarded for MEAL approval",
       data,
     });
   }
