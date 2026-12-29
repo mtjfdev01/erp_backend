@@ -96,6 +96,30 @@ export class DashboardFundraisingOverviewQueryDto {
   @IsString()
   end_date?: string;
 
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  region_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  district_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  city_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  user_id?: number;
+
   /** When true, donation/donor aggregates are limited to recurring activity. */
   @IsOptional()
   @Transform(({ value }) => {
