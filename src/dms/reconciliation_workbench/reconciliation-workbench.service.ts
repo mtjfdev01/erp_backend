@@ -512,10 +512,10 @@ export class ReconciliationWorkbenchService {
       .andWhere("COALESCE(d.donation_method, '') != 'in_kind'");
 
     if (startDate) {
-      qb.andWhere("d.created_at >= :start", { start: startDate });
+      qb.andWhere("d.date >= :start", { start: startDate });
     }
     if (endDate) {
-      qb.andWhere("d.created_at <= :end", { end: `${endDate} 23:59:59` });
+      qb.andWhere("d.date <= :end", { end: endDate });
     }
 
     if (search) {
@@ -548,10 +548,10 @@ export class ReconciliationWorkbenchService {
       .andWhere("COALESCE(d.donation_method, '') != 'in_kind'");
 
     if (startDate) {
-      qb.andWhere("d.created_at >= :start", { start: startDate });
+      qb.andWhere("d.date >= :start", { start: startDate });
     }
     if (endDate) {
-      qb.andWhere("d.created_at <= :end", { end: `${endDate} 23:59:59` });
+      qb.andWhere("d.date <= :end", { end: endDate });
     }
 
     if (search) {
@@ -585,10 +585,10 @@ export class ReconciliationWorkbenchService {
       });
 
     if (startDate) {
-      qb.andWhere("d.created_at >= :start", { start: startDate });
+      qb.andWhere("d.date >= :start", { start: startDate });
     }
     if (endDate) {
-      qb.andWhere("d.created_at <= :end", { end: `${endDate} 23:59:59` });
+      qb.andWhere("d.date <= :end", { end: endDate });
     }
 
     if (search) {
@@ -693,10 +693,10 @@ export class ReconciliationWorkbenchService {
       .where("dbd.status = :st", { st: CollectionStatus.PENDING });
 
     if (startDate) {
-      qb.andWhere("dbd.created_at >= :start", { start: startDate });
+      qb.andWhere("dbd.collection_date >= :start", { start: startDate });
     }
     if (endDate) {
-      qb.andWhere("dbd.created_at <= :end", { end: `${endDate} 23:59:59` });
+      qb.andWhere("dbd.collection_date <= :end", { end: endDate });
     }
 
     if (search) {

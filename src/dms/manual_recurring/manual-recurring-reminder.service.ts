@@ -1595,7 +1595,7 @@ export class ManualRecurringReminderService {
             statuses: ["completed", "paid", "success"],
           })
           .andWhere("d.is_archived = false")
-          .andWhere("d.created_at >= :start AND d.created_at < :end", {
+          .andWhere("d.date >= :start AND d.date < :end", {
             start: periodBounds.start,
             end: periodBounds.end,
           })

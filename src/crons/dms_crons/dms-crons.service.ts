@@ -9,7 +9,7 @@ import { ManualRecurringReminderService } from "../../dms/manual_recurring/manua
 import { ProcessManualRecurringRemindersDto } from "../../dms/manual_recurring/dto/manual-recurring-filters.dto";
 import { DmsTodosService } from "../../dms/todos/dms-todos.service";
 import { DonorFollowupCronService } from "../../dms/donor_relationship/donor-followup-cron.service";
-import { APP_TIMEZONE, sqlDateOrCreatedAtMatchesPktDay, todayYmdInPakistan } from "../../utils/pakistan-time.util";
+import { APP_TIMEZONE, todayYmdInPakistan } from "../../utils/pakistan-time.util";
 
 @Injectable()
 export class DmsCronsService {
@@ -271,7 +271,7 @@ export class DmsCronsService {
 
     try {
       const todayPkt = todayYmdInPakistan();
-      const todayMatch = sqlDateOrCreatedAtMatchesPktDay("donation", "todayPkt");
+      const todayMatch = "donation.date = :todayPkt";
 
       // 1. Find all donors who have multiple donations on the current PKT day.
       const donorsWithMultipleDonations = await this.donationRepository

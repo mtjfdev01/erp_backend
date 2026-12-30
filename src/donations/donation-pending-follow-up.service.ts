@@ -25,7 +25,6 @@ import {
 } from "./donation-pending-follow-up.constants";
 import {
   addDaysYmdInPakistan,
-  sqlDateOrCreatedAtMatchesPktDay,
   todayYmdInPakistan,
 } from "../utils/pakistan-time.util";
 
@@ -120,10 +119,7 @@ export class DonationPendingFollowUpService {
         statuses: WEBSITE_DONATION_FOLLOW_UP_STATUSES,
       })
       .andWhere("donation.is_archived = :archived", { archived: false })
-      .andWhere(
-        sqlDateOrCreatedAtMatchesPktDay("donation", "donationDate"),
-        { donationDate },
-      )
+      .andWhere("donation.date = :donationDate", { donationDate })
       .andWhere("donation.amount >= :minAmount", {
         minAmount: MIN_DONATION_FOLLOW_UP_AMOUNT,
       })

@@ -4034,10 +4034,8 @@ export class DonationsService {
         this.applyExcludeInKindDonationsFilter(query);
       }
       // 1) Main entity search/equality/date/range
-      // Date range: business `date` OR Asia/Karachi day of created_at (UTC CURRENT_DATE stamp slip)
-      applyCommonFilters(query, filters, entitySearchFields, "donation", {
-        dateFilterMode: "date_or_created_at_pkt",
-      });
+      // Date range uses donation.date (the donation day), not created_at / completion.
+      applyCommonFilters(query, filters, entitySearchFields, "donation");
       applyHybridFilters(query, hybridFilters, "donation");
 
       // Staff referral link: donation.referred_by, else donor.referred_by (legacy)
@@ -4226,9 +4224,7 @@ export class DonationsService {
       if (excludeInKindDonations === true || excludeInKindDonations === "true") {
         this.applyExcludeInKindDonationsFilter(sumQuery);
       }
-      applyCommonFilters(sumQuery, filters, entitySearchFields, "donation", {
-        dateFilterMode: "date_or_created_at_pkt",
-      });
+      applyCommonFilters(sumQuery, filters, entitySearchFields, "donation");
       applyHybridFilters(sumQuery, hybridFilters, "donation");
       if (referrerFilterAny) {
         sumQuery.andWhere(
