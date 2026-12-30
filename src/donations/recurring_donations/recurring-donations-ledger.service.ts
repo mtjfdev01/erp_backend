@@ -2265,6 +2265,9 @@ export class RecurringDonationsLedgerService {
     if (!subscription?.id || subscription.stripe_subscription_id) {
       return { created: 0, pending_count: 0 };
     }
+    if (String(subscription.status || "").trim().toLowerCase() !== "active") {
+      return { created: 0, pending_count: 0 };
+    }
 
     const frequency = billingIntervalToFrequency(subscription.billing_interval);
     if (!frequency) {
@@ -2512,6 +2515,11 @@ export class RecurringDonationsLedgerService {
     if (subscription.stripe_subscription_id) {
       throw new BadRequestException(
         "Stripe subscriptions are charged automatically — no manual installment link",
+      );
+    }
+    if (String(subscription.status || "").trim().toLowerCase() !== "active") {
+      throw new BadRequestException(
+        "Payment links are only sent for active subscriptions",
       );
     }
 
