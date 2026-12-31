@@ -26,6 +26,8 @@ import {
   ComplaintInvestigationAction,
 } from "./entities/complaint-investigation-log.entity";
 import { ComplaintActivity } from "./entities/complaint-activity.entity";
+import { ComplaintComment } from "./entities/complaint-comment.entity";
+import { AddComplaintCaseCommentDto } from "./dto/add-complaint-case-comment.dto";
 import { CreateGeneralComplaintDto } from "./dto/create-general-complaint.dto";
 import { UpdateComplaintCaseDto } from "./dto/update-complaint-case.dto";
 import { ManageComplaintNomineesDto } from "./dto/manage-complaint-nominees.dto";
@@ -57,6 +59,8 @@ export class ComplaintCaseService implements OnModuleInit {
   constructor(
     @InjectRepository(Complaint)
     private readonly complaintRepo: Repository<Complaint>,
+    @InjectRepository(ComplaintComment)
+    private readonly commentRepo: Repository<ComplaintComment>,
     @InjectRepository(ComplaintMeeting)
     private readonly meetingRepo: Repository<ComplaintMeeting>,
     @InjectRepository(ComplaintInvestigationLog)
@@ -109,6 +113,32 @@ export class ComplaintCaseService implements OnModuleInit {
     return role === UserRole.SUPER_ADMIN || role === UserRole.ADMIN;
   }
 
+  private isComplaintManager(user: User): boolean {
+    const role = String(user?.role || "").toLowerCase();
+    return (
+      this.isAdmin(user) || role === UserRole.CEO || role === "ceo"
+    );
+  }
+
+  private async isAccusedPerson(
+    complaint: Complaint,
+    user: User,
+  ): Promise<boolean> {
+    const person = await this.userRepo.findOne({
+      where: { id: Number(user.id) },
+      select: ["id", "email", "first_name", "last_name"],
+    });
+    if (!person || !complaint.accused_person_name?.trim()) return false;
+
+    const normalize = (value?: string | null) =>
+      value?.trim().replace(/\s+/g, " ").toLowerCase() || "";
+    const involvedName = normalize(complaint.accused_person_name);
+    return [
+      normalize([person.first_name, person.last_name].filter(Boolean).join(" ")),
+      normalize(person.email),
+    ].includes(involvedName);
+  }
+
   private checkAction(
     permissions: Record<string, any>,
     path: string,
@@ -131,7 +161,7 @@ export class ComplaintCaseService implements OnModuleInit {
   }
 
   private async getCasePermissions(user: User) {
-    if (this.isAdmin(user)) {
+    if (this.isComplaintManager(user)) {
       return {
         canList: true,
         canView: true,
@@ -241,8 +271,29 @@ export class ComplaintCaseService implements OnModuleInit {
     return false;
   }
 
+  private canSeeComplainerIdentity(
+    user: User,
+    complaint: Complaint,
+    perms: { canInvestigate: boolean },
+  ): boolean {
+    return (
+      !complaint.hide_complainer_identity ||
+      complaint.created_by_id === Number(user.id) ||
+      this.isAdmin(user) ||
+      perms.canInvestigate
+    );
+  }
+
   private async assertCanView(user: User, complaint: Complaint): Promise<void> {
     const perms = await this.getCasePermissions(user);
+    if (
+      complaint.hide_complainer_identity &&
+      !this.canSeeComplainerIdentity(user, complaint, perms)
+    ) {
+      throw new ForbiddenException(
+        "This complaint is confidential to its submitter and complaint officers",
+      );
+    }
     if (perms.canView || this.isStakeholder(user, complaint)) return;
     throw new ForbiddenException("You do not have permission to view this complaint");
   }
@@ -302,7 +353,12 @@ export class ComplaintCaseService implements OnModuleInit {
     event: string,
     actor?: User,
   ): Promise<void> {
-    const recipients = this.normalizeIds(userIds);
+    let recipients = this.normalizeIds(userIds);
+    if (complaint.hide_complainer_identity) {
+      recipients = recipients.filter(
+        (id) => id === Number(complaint.created_by_id),
+      );
+    }
     if (!recipients.length) return;
     try {
       await this.notificationsService.create(
@@ -329,6 +385,10 @@ export class ComplaintCaseService implements OnModuleInit {
     const perms = await this.getCasePermissions(user);
     if (!perms.canCreate) {
       throw new ForbiddenException("You do not have permission to create complaints");
+    }
+
+    if (!dto.accused_person_name?.trim()) {
+      throw new BadRequestException("Person involved is required");
     }
 
     if (
@@ -366,13 +426,15 @@ export class ComplaintCaseService implements OnModuleInit {
       scope: dto.scope || ComplaintScope.INTERNAL,
       complaint_type: ComplaintType.ONE_TIME,
       status: ComplaintStatus.OPEN,
-      complaint_workflow_status: ComplaintWorkflowStatus.ACKNOWLEDGED,
+      complaint_workflow_status: ComplaintWorkflowStatus.SUBMITTED,
       complaint_code: code,
       complaint_category: dto.complaint_category,
       complaint_category_custom:
         dto.complaint_category === ComplaintCategory.OTHER
           ? dto.complaint_category_custom?.trim() || null
           : null,
+      accused_person_name: dto.accused_person_name?.trim() || null,
+      hide_complainer_identity: dto.hide_complainer_identity ?? false,
       nominated_departments: dto.nominated_departments,
       nominated_user_ids: nominatedUsers.length ? nominatedUsers : null,
       related_issue_id: dto.related_issue_id || null,
@@ -392,10 +454,10 @@ export class ComplaintCaseService implements OnModuleInit {
       user,
       ComplaintInvestigationAction.STATUS_CHANGE,
       "Complaint submitted",
-      { status: ComplaintWorkflowStatus.ACKNOWLEDGED },
+      { status: ComplaintWorkflowStatus.SUBMITTED },
     );
 
-    if (nominatedUsers.length) {
+    if (nominatedUsers.length && !saved.hide_complainer_identity) {
       await this.notifyUsers(
         saved,
         nominatedUsers,
@@ -426,6 +488,18 @@ export class ComplaintCaseService implements OnModuleInit {
       .createQueryBuilder("c")
       .where("c.type = :kind", { kind: ComplaintKind.COMPLAINT })
       .andWhere("c.complaint_workflow_status IS NOT NULL");
+
+    if (!perms.canInvestigate && !this.isAdmin(user)) {
+      qb.andWhere(
+        new Brackets((sub) => {
+          sub
+            .where("COALESCE(c.hide_complainer_identity, false) = false")
+            .orWhere("c.created_by_id = :privacyUid", {
+              privacyUid: Number(user.id),
+            });
+        }),
+      );
+    }
 
     if (restrictToStakeholder) {
       qb.andWhere(
@@ -482,6 +556,16 @@ export class ComplaintCaseService implements OnModuleInit {
       .take(pageSize)
       .getMany();
 
+    const visibleData = data.map((complaint) =>
+      this.canSeeComplainerIdentity(user, complaint, perms)
+        ? complaint
+        : {
+            ...complaint,
+            created_by_id: null,
+            reported_by_id: null,
+          },
+    );
+
     const statusCounts: Record<string, number> = {};
     for (const status of Object.values(ComplaintWorkflowStatus)) {
       const countQb = this.complaintRepo
@@ -499,11 +583,22 @@ export class ComplaintCaseService implements OnModuleInit {
           }),
         );
       }
+      if (!perms.canInvestigate && !this.isAdmin(user)) {
+        countQb.andWhere(
+          new Brackets((sub) => {
+            sub
+              .where("COALESCE(c.hide_complainer_identity, false) = false")
+              .orWhere("c.created_by_id = :privacyUid", {
+                privacyUid: Number(user.id),
+              });
+          }),
+        );
+      }
       statusCounts[status] = await countQb.getCount();
     }
 
     return {
-      data,
+      data: visibleData,
       pagination: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) },
       statusCounts,
     };
@@ -512,7 +607,13 @@ export class ComplaintCaseService implements OnModuleInit {
   async findOne(id: number, user: User): Promise<Complaint> {
     const complaint = await this.complaintRepo.findOne({
       where: { id, type: ComplaintKind.COMPLAINT },
-      relations: ["attachments", "comments", "comments.author", "created_by"],
+      relations: [
+        "attachments",
+        "comments",
+        "comments.author",
+        "created_by",
+        "activities",
+      ],
     });
     this.assertCaseRecord(complaint);
     await this.assertCanView(user, complaint!);
@@ -536,21 +637,71 @@ export class ComplaintCaseService implements OnModuleInit {
     }
 
     const perms = await this.getCasePermissions(user);
+    const isComplainant =
+      Number(complaint!.created_by_id) === Number(user.id) ||
+      Number(complaint!.reported_by_id) === Number(user.id);
+    const isAccusedPerson = await this.isAccusedPerson(complaint!, user);
     const result: any = {
       ...complaint,
       meetings,
       investigation_logs: investigationLogs,
       related_issue: relatedIssue,
+      is_accused_person: isAccusedPerson,
+      is_complainant: isComplainant,
       permissions: {
         ...perms,
         isStakeholder: this.isStakeholder(user, complaint!),
       },
     };
 
+    const canIdentify = this.canSeeComplainerIdentity(user, complaint!, perms);
+    const canSeeInternalComments =
+      (perms.canInvestigate || this.isAdmin(user)) &&
+      !isComplainant &&
+      !isAccusedPerson;
+    result.comments = (complaint!.comments || [])
+      .filter((comment) => canSeeInternalComments || !comment.is_internal)
+      .map((comment) => {
+        if (
+          !canIdentify &&
+          Number(comment.author?.id) === Number(complaint!.created_by_id)
+        ) {
+          return { ...comment, author: null };
+        }
+        return comment;
+      });
+    result.activities = (complaint!.activities || []).filter(
+      (activity) =>
+        canSeeInternalComments ||
+        activity.action !== "complaint_comment_added" ||
+        !activity.details?.is_internal,
+    );
+    if (!canSeeInternalComments) {
+      result.investigation_logs = investigationLogs
+        .filter((log) => log.action === ComplaintInvestigationAction.STATUS_CHANGE)
+        .map((log) => ({
+          id: log.id,
+          action: log.action,
+          created_at: log.created_at,
+          metadata: {
+            status: log.metadata?.status,
+            to: log.metadata?.to,
+          },
+        }));
+    }
+    if (!canIdentify) {
+      result.created_by_id = null;
+      result.reported_by_id = null;
+      result.created_by = null;
+      result.reported_by = null;
+    }
+
     if (!perms.canViewNominees && !this.isStakeholder(user, complaint!)) {
       result.nominated_departments = [];
       result.nominated_user_ids = [];
-      result.investigator_ids = [];
+      if (!perms.canManageNominees) {
+        result.investigator_ids = [];
+      }
     }
 
     return result;
@@ -575,25 +726,145 @@ export class ComplaintCaseService implements OnModuleInit {
     ) {
       throw new ForbiddenException("You cannot update this complaint");
     }
+    if (
+      dto.hide_complainer_identity != null &&
+      Number(complaint!.created_by_id) !== Number(user.id)
+    ) {
+      throw new ForbiddenException(
+        "Only the complainant can change the identity confidentiality setting",
+      );
+    }
+    if (
+      dto.department != null &&
+      Number(complaint!.created_by_id) !== Number(user.id)
+    ) {
+      throw new ForbiddenException(
+        "Only the complainant can change the submitting department",
+      );
+    }
+    if (
+      dto.accused_person_name != null &&
+      !dto.accused_person_name.trim()
+    ) {
+      throw new BadRequestException("Person involved is required");
+    }
+    if (
+      dto.nominated_departments != null &&
+      dto.nominated_departments.length === 0
+    ) {
+      throw new BadRequestException("At least one nominated department is required");
+    }
+    const nextCategory = dto.complaint_category ?? complaint!.complaint_category;
+    const nextCustomCategory =
+      dto.complaint_category_custom ?? complaint!.complaint_category_custom;
+    if (
+      nextCategory === ComplaintCategory.OTHER &&
+      !nextCustomCategory?.trim()
+    ) {
+      throw new BadRequestException(
+        "Custom category is required when category is Other",
+      );
+    }
+    if (dto.complainer_narrative != null) {
+      if (
+        Number(complaint!.created_by_id) !== Number(user.id) &&
+        !perms.canAddNarrative &&
+        !this.isAdmin(user)
+      ) {
+        throw new ForbiddenException("You cannot update complainer narrative");
+      }
+    }
+    if (dto.related_issue_id != null) {
+      const related = await this.complaintRepo.findOne({
+        where: { id: dto.related_issue_id, type: ComplaintKind.ISSUE },
+        select: ["id"],
+      });
+      if (!related) {
+        throw new BadRequestException("Related issue not found");
+      }
+    }
+
+    const previousNominatedUsers = this.normalizeIds(
+      complaint!.nominated_user_ids,
+    );
+    const nextNominatedUsers =
+      dto.nominated_user_ids != null
+        ? this.normalizeIds(dto.nominated_user_ids)
+        : previousNominatedUsers;
 
     Object.assign(complaint!, {
       ...(dto.title != null ? { title: dto.title.trim() } : {}),
       ...(dto.description != null ? { description: dto.description.trim() } : {}),
+      ...(dto.complainer_narrative != null
+        ? { complainer_narrative: dto.complainer_narrative.trim() }
+        : {}),
+      ...(dto.department != null ? { department: dto.department } : {}),
       ...(dto.complaint_category != null
         ? { complaint_category: dto.complaint_category }
         : {}),
-      ...(dto.complaint_category_custom != null
-        ? { complaint_category_custom: dto.complaint_category_custom.trim() }
+      ...(dto.complaint_category != null ||
+      dto.complaint_category_custom != null
+        ? {
+            complaint_category_custom:
+              nextCategory === ComplaintCategory.OTHER
+                ? nextCustomCategory?.trim() || null
+                : null,
+          }
         : {}),
       ...(dto.project_name != null ? { project_name: dto.project_name.trim() } : {}),
-      ...(dto.related_issue_id != null
+      ...(dto.accused_person_name != null
+        ? { accused_person_name: dto.accused_person_name.trim() || null }
+        : {}),
+      ...(dto.hide_complainer_identity != null
+        ? { hide_complainer_identity: dto.hide_complainer_identity }
+        : {}),
+      ...(dto.related_issue_id !== undefined
         ? { related_issue_id: dto.related_issue_id }
+        : {}),
+      ...(dto.nominated_departments != null
+        ? { nominated_departments: [...new Set(dto.nominated_departments)] }
+        : {}),
+      ...(dto.nominated_user_ids != null
+        ? { nominated_user_ids: nextNominatedUsers.length ? nextNominatedUsers : null }
         : {}),
       updated_by_id: user.id,
     });
 
     await this.complaintRepo.save(complaint!);
     await this.logActivity(complaint!, user, "complaint_updated");
+    if (dto.complainer_narrative != null) {
+      await this.logInvestigation(
+        id,
+        user,
+        ComplaintInvestigationAction.NARRATIVE_UPDATE,
+        "Complainer narrative updated",
+      );
+    }
+    if (dto.nominated_departments != null || dto.nominated_user_ids != null) {
+      await this.logInvestigation(
+        id,
+        user,
+        ComplaintInvestigationAction.NOMINEE_UPDATE,
+        "Nominees updated",
+        {
+          nominated_departments: complaint!.nominated_departments,
+          nominated_user_ids: complaint!.nominated_user_ids,
+        },
+      );
+    }
+    const newUsers = nextNominatedUsers.filter(
+      (uid) => !previousNominatedUsers.includes(uid),
+    );
+    if (newUsers.length && !complaint!.hide_complainer_identity) {
+      await this.notifyUsers(
+        complaint!,
+        newUsers,
+        "Complaint nomination",
+        `You have been nominated in complaint ${complaint!.complaint_code}`,
+        "nominee_added",
+        user,
+      );
+    }
     return this.findOne(id, user);
   }
 
@@ -602,15 +873,29 @@ export class ComplaintCaseService implements OnModuleInit {
     dto: UpdateComplaintWorkflowStatusDto,
     user: User,
   ): Promise<Complaint> {
-    const perms = await this.getCasePermissions(user);
-    if (!perms.canUpdateStatus) {
-      throw new ForbiddenException("You do not have permission to update complaint status");
-    }
-
     const complaint = await this.complaintRepo.findOne({
       where: { id, type: ComplaintKind.COMPLAINT },
     });
     this.assertCaseRecord(complaint);
+    await this.assertCanView(user, complaint!);
+    const isExcludedViewer =
+      Number(complaint!.created_by_id) === Number(user.id) ||
+      Number(complaint!.reported_by_id) === Number(user.id) ||
+      (await this.isAccusedPerson(complaint!, user));
+    if (isExcludedViewer) {
+      throw new ForbiddenException(
+        "Complainants and the person involved cannot update complaint status.",
+      );
+    }
+
+    const isAssignedInvestigator = this.normalizeIds(
+      complaint!.investigator_ids,
+    ).includes(Number(user.id));
+    if (!this.isComplaintManager(user) && !isAssignedInvestigator) {
+      throw new ForbiddenException(
+        "Only complaint managers and assigned investigators can update status.",
+      );
+    }
 
     const previous = complaint!.complaint_workflow_status;
     complaint!.complaint_workflow_status = dto.status;
@@ -621,6 +906,7 @@ export class ComplaintCaseService implements OnModuleInit {
 
     if (
       dto.status === ComplaintWorkflowStatus.RESOLVED ||
+      dto.status === ComplaintWorkflowStatus.CLOSED ||
       dto.status === ComplaintWorkflowStatus.CLOSED_REJECTED
     ) {
       complaint!.status = ComplaintStatus.CLOSED;
@@ -629,10 +915,14 @@ export class ComplaintCaseService implements OnModuleInit {
       dto.status === ComplaintWorkflowStatus.UNDER_REVIEW ||
       dto.status === ComplaintWorkflowStatus.INVESTIGATING ||
       dto.status === ComplaintWorkflowStatus.PENDING_INFORMATION ||
-      dto.status === ComplaintWorkflowStatus.ESCALATED
+      dto.status === ComplaintWorkflowStatus.ESCALATED ||
+      dto.status === ComplaintWorkflowStatus.DECISION_MADE
     ) {
       complaint!.status = ComplaintStatus.IN_PROGRESS;
-    } else if (dto.status === ComplaintWorkflowStatus.ACKNOWLEDGED) {
+    } else if (
+      dto.status === ComplaintWorkflowStatus.ACKNOWLEDGED ||
+      dto.status === ComplaintWorkflowStatus.SUBMITTED
+    ) {
       complaint!.status = ComplaintStatus.OPEN;
     }
 
@@ -667,15 +957,30 @@ export class ComplaintCaseService implements OnModuleInit {
     dto: ManageComplaintNomineesDto,
     user: User,
   ): Promise<Complaint> {
-    const perms = await this.getCasePermissions(user);
-    if (!perms.canManageNominees) {
-      throw new ForbiddenException("You do not have permission to manage nominees");
-    }
-
     const complaint = await this.complaintRepo.findOne({
       where: { id, type: ComplaintKind.COMPLAINT },
     });
     this.assertCaseRecord(complaint);
+    await this.assertCanView(user, complaint!);
+    if (
+      Number(complaint!.created_by_id) === Number(user.id) ||
+      Number(complaint!.reported_by_id) === Number(user.id) ||
+      (await this.isAccusedPerson(complaint!, user))
+    ) {
+      throw new ForbiddenException(
+        "Complainants and the person involved cannot manage complaint assignments.",
+      );
+    }
+    if (!this.isComplaintManager(user)) {
+      throw new ForbiddenException(
+        "Only a CEO or admin can manage complaint assignments.",
+      );
+    }
+    if (this.normalizeIds(complaint!.investigator_ids).includes(Number(user.id))) {
+      throw new ForbiddenException(
+        "Assigned investigators cannot change their own assignment.",
+      );
+    }
 
     const previousUsers = this.normalizeIds(complaint!.nominated_user_ids);
     if (dto.nominated_departments != null) {
@@ -696,7 +1001,7 @@ export class ComplaintCaseService implements OnModuleInit {
     const newUsers = this.normalizeIds(complaint!.nominated_user_ids).filter(
       (uid) => !previousUsers.includes(uid),
     );
-    if (newUsers.length) {
+    if (newUsers.length && !complaint!.hide_complainer_identity) {
       await this.notifyUsers(
         complaint!,
         newUsers,
@@ -775,6 +1080,7 @@ export class ComplaintCaseService implements OnModuleInit {
       where: { id, type: ComplaintKind.COMPLAINT },
     });
     this.assertCaseRecord(complaint);
+    await this.assertCanView(user, complaint!);
 
     const log = await this.investigationLogRepo.save(
       this.investigationLogRepo.create({
@@ -786,6 +1092,78 @@ export class ComplaintCaseService implements OnModuleInit {
     );
 
     return log;
+  }
+
+  async addCaseComment(
+    id: number,
+    dto: AddComplaintCaseCommentDto,
+    user: User,
+  ): Promise<ComplaintComment> {
+    const complaint = await this.complaintRepo.findOne({
+      where: { id, type: ComplaintKind.COMPLAINT },
+    });
+    this.assertCaseRecord(complaint);
+    await this.assertCanView(user, complaint!);
+
+    const perms = await this.getCasePermissions(user);
+    const isComplainant =
+      Number(complaint!.created_by_id) === Number(user.id) ||
+      Number(complaint!.reported_by_id) === Number(user.id);
+    const isAccusedPerson = await this.isAccusedPerson(complaint!, user);
+    const isOfficer =
+      (perms.canInvestigate || this.isAdmin(user)) &&
+      !isComplainant &&
+      !isAccusedPerson;
+    const content = dto.content.trim();
+    if (!content) {
+      throw new BadRequestException("Message is required");
+    }
+    if (!isComplainant && !isOfficer) {
+      throw new ForbiddenException(
+        "Only the complainant or a complaint officer can reply",
+      );
+    }
+    if (dto.is_internal && !isOfficer) {
+      throw new ForbiddenException(
+        "Only complaint officers can add internal notes",
+      );
+    }
+
+    const saved = await this.commentRepo.save(
+      this.commentRepo.create({
+        complaint: complaint!,
+        content,
+        author: user,
+        is_internal: dto.is_internal === true,
+        mentioned_user_ids: null,
+      }),
+    );
+    await this.logActivity(complaint!, user, "complaint_comment_added", {
+      is_internal: saved.is_internal,
+    });
+
+    if (!saved.is_internal) {
+      const recipients = isComplainant
+        ? [
+            ...(complaint!.nominated_user_ids || []),
+            ...(complaint!.investigator_ids || []),
+          ]
+        : [complaint!.created_by_id];
+      await this.notifyUsers(
+        complaint!,
+        recipients,
+        "New complaint reply",
+        `There is a new reply on complaint ${complaint!.complaint_code}`,
+        "comment_added",
+        user,
+      );
+    }
+
+    const result = await this.commentRepo.findOne({
+      where: { id: saved.id },
+      relations: ["author"],
+    });
+    return result || saved;
   }
 
   async listMeetings(id: number, user: User): Promise<ComplaintMeeting[]> {
@@ -810,6 +1188,7 @@ export class ComplaintCaseService implements OnModuleInit {
       where: { id, type: ComplaintKind.COMPLAINT },
     });
     this.assertCaseRecord(complaint);
+    await this.assertCanView(user, complaint!);
 
     const attendeeUsers = this.normalizeIds(dto.attendee_user_ids);
     const meeting = await this.meetingRepo.save(
@@ -866,6 +1245,7 @@ export class ComplaintCaseService implements OnModuleInit {
       where: { id: complaintId, type: ComplaintKind.COMPLAINT },
     });
     this.assertCaseRecord(complaint);
+    await this.assertCanView(user, complaint!);
 
     const meeting = await this.meetingRepo.findOne({
       where: { id: meetingId, complaint_id: complaintId },
@@ -960,13 +1340,35 @@ export class ComplaintCaseService implements OnModuleInit {
     return COMPLAINT_WORKFLOW_STATUS_OPTIONS;
   }
 
-  async listForLookup(params?: EntityLookupParams): Promise<LookupOption[]> {
+  async listForLookup(
+    params: EntityLookupParams | undefined,
+    user: User,
+  ): Promise<LookupOption[]> {
+    const perms = await this.getCasePermissions(user);
     return listEntityLookup(
       this.complaintRepo,
       {
         profile: LOOKUP_PROFILES.complaint_cases,
         searchFields: ["title"],
         labelFallback: (row) => `#${row.id}`,
+        extraWhere: (qb, alias) => {
+          qb.andWhere(`${alias}.type = :lookupComplaintKind`, {
+            lookupComplaintKind: ComplaintKind.COMPLAINT,
+          });
+          if (!perms.canInvestigate && !this.isAdmin(user)) {
+            qb.andWhere(
+              new Brackets((sub) => {
+                sub
+                  .where(
+                    `COALESCE(${alias}.hide_complainer_identity, false) = false`,
+                  )
+                  .orWhere(`${alias}.created_by_id = :lookupPrivacyUid`, {
+                    lookupPrivacyUid: Number(user.id),
+                  });
+              }),
+            );
+          }
+        },
       },
       params,
     );

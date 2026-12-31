@@ -18,6 +18,9 @@ export class ComplaintComment extends BaseEntity {
   @Column({ type: "int", array: true, nullable: true })
   mentioned_user_ids: number[] | null;
 
+  @Column({ type: "boolean", default: false })
+  is_internal: boolean;
+
   @ManyToOne(() => User, (user) => user.id, {
     nullable: true,
     onDelete: "SET NULL",
