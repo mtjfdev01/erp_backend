@@ -5026,7 +5026,6 @@ export class TasksService implements OnModuleInit {
           "Only Admin/Manager/Lead roles can reassign tasks",
         );
       }
-
       const oldAssignedUserIds = Array.isArray(task.assigned_user_ids)
         ? [...task.assigned_user_ids]
         : null;

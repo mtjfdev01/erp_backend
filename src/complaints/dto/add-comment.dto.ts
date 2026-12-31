@@ -1,4 +1,10 @@
-import { IsArray, IsInt, IsOptional, IsString } from "class-validator";
+import {
+  IsArray,
+  IsBoolean,
+  IsInt,
+  IsOptional,
+  IsString,
+} from "class-validator";
 
 export class AddCommentDto {
   @IsString()
@@ -8,4 +14,8 @@ export class AddCommentDto {
   @IsArray()
   @IsInt({ each: true })
   mentioned_user_ids?: number[];
+
+  @IsOptional()
+  @IsBoolean()
+  is_internal?: boolean;
 }

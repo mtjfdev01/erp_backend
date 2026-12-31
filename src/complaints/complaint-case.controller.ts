@@ -21,6 +21,7 @@ import { UpdateComplaintNarrativesDto } from "./dto/update-complaint-narratives.
 import { CreateComplaintMeetingDto } from "./dto/create-complaint-meeting.dto";
 import { UpdateComplaintMeetingDto } from "./dto/update-complaint-meeting.dto";
 import { AddInvestigationLogDto } from "./dto/add-investigation-log.dto";
+import { AddComplaintCaseCommentDto } from "./dto/add-complaint-case-comment.dto";
 import { JwtGuard } from "../auth/jwt.guard";
 import { PermissionsGuard } from "../permissions/guards/permissions.guard";
 import { RequiredPermissions } from "../permissions";
@@ -85,6 +86,7 @@ export class ComplaintCaseController {
   @Get("lookup")
   @RequiredPermissions([...COMPLAINT_CASE_LIST_VIEW_GUARD])
   async lookup(
+    @CurrentUser() user: User,
     @Query("search") search?: string,
     @Query("limit") limit?: string,
     @Query("activeOnly") activeOnly?: string,
@@ -100,7 +102,7 @@ export class ComplaintCaseController {
             : activeOnly === "false" || activeOnly === "0"
               ? false
               : undefined,
-      });
+      }, user);
       return res.status(HttpStatus.OK).json({
         success: true,
         message: "Lookup retrieved successfully",
@@ -195,6 +197,18 @@ export class ComplaintCaseController {
       dto,
       user,
     );
+    return res.status(HttpStatus.CREATED).json({ success: true, data: result });
+  }
+
+  @Post(":id/comments")
+  @RequiredPermissions([...COMPLAINT_CASE_VIEW_GUARD])
+  async addComment(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() dto: AddComplaintCaseCommentDto,
+    @CurrentUser() user: User,
+    @Res() res: Response,
+  ) {
+    const result = await this.complaintCaseService.addCaseComment(id, dto, user);
     return res.status(HttpStatus.CREATED).json({ success: true, data: result });
   }
 

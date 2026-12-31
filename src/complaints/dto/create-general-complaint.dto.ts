@@ -4,6 +4,8 @@ import {
   IsEnum,
   IsArray,
   IsInt,
+  IsBoolean,
+  IsNotEmpty,
   MaxLength,
   MinLength,
 } from "class-validator";
@@ -39,6 +41,15 @@ export class CreateGeneralComplaintDto {
   @IsString()
   @MaxLength(255)
   complaint_category_custom?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(255)
+  accused_person_name: string;
+
+  @IsOptional()
+  @IsBoolean()
+  hide_complainer_identity?: boolean;
 
   @IsArray()
   @IsEnum(Department, { each: true })

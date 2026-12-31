@@ -67,6 +67,7 @@ export enum RecurrenceEndType {
 export enum ComplaintCategory {
   HARASSMENT = "harassment",
   MISCONDUCT = "misconduct",
+  MISUSE_OF_RESOURCES = "misuse_of_resources",
   CORRUPTION = "corruption",
   DISCRIMINATION = "discrimination",
   NEGLIGENCE = "negligence",
@@ -79,12 +80,15 @@ export enum ComplaintCategory {
 
 /** Grievance workflow — only for type = complaint (general case). */
 export enum ComplaintWorkflowStatus {
+  SUBMITTED = "submitted",
   ACKNOWLEDGED = "acknowledged",
   UNDER_REVIEW = "under_review",
   INVESTIGATING = "investigating",
   PENDING_INFORMATION = "pending_information",
   ESCALATED = "escalated",
+  DECISION_MADE = "decision_made",
   RESOLVED = "resolved",
+  CLOSED = "closed",
   CLOSED_REJECTED = "closed_rejected",
 }
 
@@ -261,6 +265,9 @@ export class Complaint {
 
   /** Grievance-only fields (type = complaint, general workflow). Issues ignore these. */
 
+  @Column({ type: "varchar", length: 36, nullable: true, unique: true })
+  ticket_tracking_code: string | null;
+
   @Column({ type: "varchar", length: 32, nullable: true, unique: true })
   complaint_code: string;
 
@@ -273,6 +280,12 @@ export class Complaint {
 
   @Column({ type: "varchar", nullable: true })
   complaint_category_custom: string;
+
+  @Column({ type: "varchar", length: 255, nullable: true })
+  accused_person_name: string | null;
+
+  @Column({ type: "boolean", default: false })
+  hide_complainer_identity: boolean;
 
   /** Stored as varchar so workflow values can evolve without Postgres enum cast failures. */
   @Column({

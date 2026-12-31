@@ -5,6 +5,8 @@ import {
   IsDateString,
   IsArray,
   IsInt,
+  IsIn,
+  MaxLength,
 } from "class-validator";
 import {
   ComplaintPriority,
@@ -18,6 +20,25 @@ import {
 import { Department } from "../../users/user.entity";
 
 export class UpdateComplaintDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  request_category?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  request_problem?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  request_location?: string;
+
+  @IsOptional()
+  @IsIn(["me", "dept", "site"])
+  request_impact?: "me" | "dept" | "site";
+
   @IsOptional()
   @IsString()
   title?: string;

@@ -5,6 +5,7 @@ import { ComplaintCaseService } from "./complaint-case.service";
 import { ComplaintsController } from "./complaints.controller";
 import { ComplaintCaseController } from "./complaint-case.controller";
 import { ComplaintCasePublicController } from "./complaint-case-public.controller";
+import { TicketPublicController } from "./ticket-public.controller";
 import { Complaint } from "./entities/complaint.entity";
 import { ComplaintNotification } from "./entities/complaint-notification.entity";
 import { ComplaintAttachment } from "./entities/complaint-attachment.entity";
@@ -51,6 +52,7 @@ import { NotificationsModule } from "../notifications/notifications.module";
     ComplaintsController,
     ComplaintCaseController,
     ComplaintCasePublicController,
+    TicketPublicController,
   ],
   providers: [ComplaintsService, ComplaintCaseService, ComplaintsCronsService],
   exports: [ComplaintsService, ComplaintCaseService],

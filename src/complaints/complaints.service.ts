@@ -4,12 +4,15 @@ import {
   ConflictException,
   ForbiddenException,
   BadRequestException,
+  InternalServerErrorException,
   Logger,
+  OnModuleInit,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository, SelectQueryBuilder, IsNull, Not, Brackets, In } from "typeorm";
 import {
   Complaint,
+  ComplaintPriority,
   ComplaintStatus,
   ComplaintWorkflowType,
   ComplaintType,
@@ -58,9 +61,14 @@ import {
   type EntityLookupParams,
   type LookupOption,
 } from "../utils/lookup";
+import {
+  buildHelpRequestDescription,
+  validateHelpRequestDetails,
+} from "./utils/help-request.util";
+import { generateTicketTrackingCode } from "./utils/ticket-tracking-code.util";
 
 @Injectable()
-export class ComplaintsService {
+export class ComplaintsService implements OnModuleInit {
   private readonly logger = new Logger(ComplaintsService.name);
   private readonly searchableColumns = ["title", "description", "project_name"];
 
@@ -88,6 +96,89 @@ export class ComplaintsService {
     private readonly dataScopeService: DataScopeService,
     private readonly notificationsService: NotificationsService,
   ) {}
+
+  async onModuleInit(): Promise<void> {
+    while (true) {
+      const ticketsNeedingCode = await this.complaintRepo
+        .createQueryBuilder("ticket")
+        .select(["ticket.id", "ticket.ticket_tracking_code"])
+        .where("ticket.complaint_code IS NULL")
+        .andWhere(
+          "(ticket.ticket_tracking_code IS NULL OR length(ticket.ticket_tracking_code) > 14)",
+        )
+        .take(250)
+        .getMany();
+      if (ticketsNeedingCode.length === 0) break;
+
+      const generatedCodes = new Set<string>();
+      const replacements = await Promise.all(
+        ticketsNeedingCode.map(async (ticket) => {
+          let code = await this.createUniqueTicketTrackingCode();
+          while (generatedCodes.has(code)) {
+            code = await this.createUniqueTicketTrackingCode();
+          }
+          generatedCodes.add(code);
+          return { ticket, code };
+        }),
+      );
+
+      await Promise.all(
+        replacements.map(({ ticket, code }) =>
+          this.complaintRepo.update(
+            {
+              id: ticket.id,
+              ticket_tracking_code: ticket.ticket_tracking_code ?? IsNull(),
+            },
+            { ticket_tracking_code: code },
+          ),
+        ),
+      );
+    }
+  }
+
+  private async createUniqueTicketTrackingCode(): Promise<string> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const code = generateTicketTrackingCode();
+      const existing = await this.complaintRepo.findOne({
+        where: { ticket_tracking_code: code },
+        select: ["id"],
+      });
+      if (!existing) return code;
+    }
+
+    throw new InternalServerErrorException(
+      "Unable to generate a unique ticket tracking code",
+    );
+  }
+
+  async trackTicketByCode(code: string) {
+    const normalized = String(code || "").trim().toUpperCase();
+    const ticket = await this.complaintRepo.findOne({
+      where: { ticket_tracking_code: normalized },
+      select: [
+        "ticket_tracking_code",
+        "title",
+        "status",
+        "priority",
+        "created_at",
+        "updated_at",
+      ],
+    });
+
+    if (!ticket) {
+      throw new NotFoundException("Ticket not found for this tracking code");
+    }
+
+    return {
+      record_type: "ticket",
+      ticket_tracking_code: ticket.ticket_tracking_code,
+      title: ticket.title,
+      status: ticket.status,
+      priority: ticket.priority,
+      created_at: ticket.created_at,
+      updated_at: ticket.updated_at,
+    };
+  }
 
   private normalizeUserIds(ids?: number[] | null): number[] {
     return [
@@ -429,6 +520,47 @@ export class ComplaintsService {
     };
   }
 
+  private canSeeInternalTaskComments(
+    task: Complaint,
+    user: User,
+    perms: {
+      canUpdate: boolean;
+      canAssign: boolean;
+      canApprove: boolean;
+      canComplete: boolean;
+    },
+  ): boolean {
+    const userId = Number(user.id);
+    const assignedIds = Array.isArray(task.assigned_user_ids)
+      ? task.assigned_user_ids.map(Number).filter(Number.isFinite)
+      : [];
+    const approverIds = Array.isArray(task.approval_required_user_ids)
+      ? task.approval_required_user_ids.map(Number).filter(Number.isFinite)
+      : [];
+    const isManagerOfAssignee =
+      !!user.department &&
+      [UserRole.DEPT_HEAD, UserRole.MANAGER, UserRole.TEAM_LEAD].includes(
+        user.role,
+      ) &&
+      Array.isArray(task.assigned_users_meta) &&
+      task.assigned_users_meta.some(
+        (meta) => meta.department === user.department,
+      );
+    const isAdminRole =
+      user.role === UserRole.SUPER_ADMIN || user.role === UserRole.ADMIN;
+
+    return (
+      perms.canUpdate ||
+      perms.canAssign ||
+      perms.canApprove ||
+      perms.canComplete ||
+      assignedIds.includes(userId) ||
+      approverIds.includes(userId) ||
+      isManagerOfAssignee ||
+      isAdminRole
+    );
+  }
+
   private async upsertComplaintApprovalState(task: Complaint): Promise<void> {
     if (!task || !task.id) {
       return;
@@ -740,6 +872,7 @@ export class ComplaintsService {
       }
 
       const task = this.complaintRepo.create({
+        ticket_tracking_code: await this.createUniqueTicketTrackingCode(),
         title: dto.title,
         description: dto.description || "",
         department: dto.department,
@@ -2003,6 +2136,19 @@ export class ComplaintsService {
             "Insufficient permissions to view this task",
           );
         }
+
+        const canSeeInternalComments = this.canSeeInternalTaskComments(
+          task,
+          currentUser,
+          perms,
+        );
+        task.comments = (task.comments || []).filter(
+          (comment) => canSeeInternalComments || !comment.is_internal,
+        );
+        task.activities = (task.activities || []).filter(
+          (activity) =>
+            canSeeInternalComments || !activity.details?.is_internal,
+        );
       }
 
       // Add recurrence info if applicable
@@ -2279,6 +2425,47 @@ export class ComplaintsService {
         }
       }
 
+      const requestFields = [
+        dto.request_category,
+        dto.request_problem,
+        dto.request_location,
+        dto.request_impact,
+      ];
+      let helpRequestPriority: ComplaintPriority | undefined;
+      if (requestFields.some((value) => value !== undefined)) {
+        if (task.type !== ComplaintKind.ISSUE) {
+          throw new BadRequestException(
+            "Help request details can only be updated on Get help requests",
+          );
+        }
+        if (
+          !dto.request_category?.trim() ||
+          !dto.request_problem?.trim() ||
+          !dto.request_location?.trim() ||
+          !dto.request_impact
+        ) {
+          throw new BadRequestException(
+            "Category, problem, location, and impact are required",
+          );
+        }
+
+        const requestDetails = {
+          category: dto.request_category.trim(),
+          problem: dto.request_problem.trim(),
+          location: dto.request_location.trim(),
+          impact: dto.request_impact,
+        };
+        helpRequestPriority = validateHelpRequestDetails(
+          dto.department ?? task.department,
+          requestDetails,
+        );
+        finalDescription = buildHelpRequestDescription(
+          requestDetails,
+          finalDescription,
+          helpRequestPriority,
+        );
+      }
+
       const oldDueDate = task.due_date ? new Date(task.due_date).getTime() : null;
       const newDueDate = dto.due_date ? new Date(dto.due_date).getTime() : oldDueDate;
 
@@ -2291,7 +2478,7 @@ export class ComplaintsService {
         title: dto.title ?? task.title,
         description: finalDescription,
         department: dto.department ?? task.department,
-        priority: dto.priority ?? task.priority,
+        priority: helpRequestPriority ?? dto.priority ?? task.priority,
         type: dto.type ?? task.type,
         scope: dto.scope ?? task.scope,
         status: dto.status ?? task.status,
@@ -2630,6 +2817,17 @@ export class ComplaintsService {
       ) {
         throw new ForbiddenException(
           "Only Admin/Manager/Lead roles can reassign tasks",
+        );
+      }
+      const assignedIds = [
+        ...(Array.isArray(task.assigned_user_ids) ? task.assigned_user_ids : []),
+        ...(Array.isArray(task.assigned_users_meta)
+          ? task.assigned_users_meta.map((assignee) => assignee?.user_id)
+          : []),
+      ].map(Number);
+      if (assignedIds.includes(Number(currentUser.id))) {
+        throw new ForbiddenException(
+          "Assigned users cannot change their own assignment.",
         );
       }
 
@@ -3046,9 +3244,19 @@ export class ComplaintsService {
   ): Promise<ComplaintComment> {
     try {
       const task = await this.findOne(id, currentUser);
+      const isInternal = dto.is_internal === true;
+      const perms = await this.getComplaintPermissionsForUser(currentUser);
+      if (
+        isInternal &&
+        !this.canSeeInternalTaskComments(task, currentUser, perms)
+      ) {
+        throw new ForbiddenException(
+          "Only ticket handlers can add internal notes",
+        );
+      }
       const mentionedUserIds = Array.from(
         new Set(
-          (dto.mentioned_user_ids || [])
+          (isInternal ? [] : dto.mentioned_user_ids || [])
             .map((v) => Number(v))
             .filter((v) => Number.isInteger(v) && v > 0),
         ),
@@ -3057,6 +3265,7 @@ export class ComplaintsService {
         complaint: task,
         content: dto.content,
         author: currentUser,
+        is_internal: isInternal,
         mentioned_user_ids:
           mentionedUserIds.length > 0 ? mentionedUserIds : null,
       });
@@ -3066,11 +3275,12 @@ export class ComplaintsService {
         relations: ["author"],
       });
       await this.logActivity(task, currentUser, "comment_added", {
-        content: dto.content?.slice(0, 120),
+        ...(isInternal ? {} : { content: dto.content?.slice(0, 120) }),
+        is_internal: isInternal,
         mentioned_user_ids: mentionedUserIds,
       });
 
-      if (mentionedUserIds.length > 0) {
+      if (!isInternal && mentionedUserIds.length > 0) {
         await this.notifyMentionedUsersOnComment(
           task,
           dto.content,
@@ -3079,12 +3289,14 @@ export class ComplaintsService {
         );
       }
 
-      await this.sendCommentNotifications(
-        task,
-        dto.content,
-        mentionedUserIds,
-        currentUser,
-      );
+      if (!isInternal) {
+        await this.sendCommentNotifications(
+          task,
+          dto.content,
+          mentionedUserIds,
+          currentUser,
+        );
+      }
 
       return withAuthor || saved;
     } catch (e) {

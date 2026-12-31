@@ -68,6 +68,7 @@ export enum Department {
   SMD = "smd",
   CALL_CENTER = "call_center",
   OPERATIONS = "operations",
+  CEO_OFFICE = "ceo_office",
 }
 
 @Entity()
