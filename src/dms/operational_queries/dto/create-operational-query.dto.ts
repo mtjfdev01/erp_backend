@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsInt,
   IsNotEmpty,
   IsObject,
@@ -59,4 +60,14 @@ export class CreateOperationalQueryDto {
   @IsOptional()
   @IsObject()
   subject_meta?: Record<string, unknown>;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  initiative_id?: number | null;
+
+  @IsOptional()
+  @IsBoolean()
+  waiting_on_vendor?: boolean;
 }

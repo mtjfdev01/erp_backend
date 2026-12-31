@@ -1,6 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository, SelectQueryBuilder } from "typeorm";
+import { Brackets, Repository, SelectQueryBuilder } from "typeorm";
 import { Donation } from "../donations/entities/donation.entity";
 import { Donor } from "../dms/donor/entities/donor.entity";
 import {
@@ -11,6 +11,10 @@ import { DonationBoxDonation } from "../dms/donation_box/donation_box_donation/e
 import { Event } from "../dms/events/entities/event.entity";
 import { Campaign } from "../dms/campaigns/entities/campaign.entity";
 import { RecurringDonation } from "../donations/recurring_donations/entities/recurring-donation.entity";
+import { Region } from "../dms/geographic/regions/entities/region.entity";
+import { District } from "../dms/geographic/districts/entities/district.entity";
+import { City } from "../dms/geographic/cities/entities/city.entity";
+import { User, Department } from "../users/user.entity";
 import {
   formatCount,
   formatPkrCompact,
@@ -56,6 +60,14 @@ export class DashboardAggregateService {
     private readonly campaignRepo: Repository<Campaign>,
     @InjectRepository(RecurringDonation)
     private readonly recurringDonationRepo: Repository<RecurringDonation>,
+    @InjectRepository(Region)
+    private readonly regionRepo: Repository<Region>,
+    @InjectRepository(District)
+    private readonly districtRepo: Repository<District>,
+    @InjectRepository(City)
+    private readonly cityRepo: Repository<City>,
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
   ) {}
 
   /**
@@ -124,6 +136,10 @@ export class DashboardAggregateService {
     start_date?: string;
     end_date?: string;
     recurring_only?: boolean;
+    region_id?: number;
+    district_id?: number;
+    city_id?: number;
+    user_id?: number;
   }): Promise<{
     cards: {
       total_donations_amount: number;
@@ -159,6 +175,7 @@ export class DashboardAggregateService {
       /** In-kind completed donations amount (donation.amount / valued) */
       in_kind_donations_amount: number;
     };
+    hide_online: boolean;
     period: {
       start: string;
       end: string;
@@ -199,6 +216,8 @@ export class DashboardAggregateService {
     const formatMonth = (d: Date) =>
       MONTH_NAMES[d.getUTCMonth()] + " " + d.getUTCFullYear();
     const recurringOnly = query.recurring_only === true;
+    const slice = await this.resolveFundraisingSlice(query);
+    const hideOnline = slice.geo.active;
 
     // Date range behavior (simple):
     // - if `date` set: that day only
@@ -231,6 +250,7 @@ export class DashboardAggregateService {
     // 1) donations: completed + not archived, filter by donation.date
     let donationsAggQb = this.donationRepo
       .createQueryBuilder("d")
+      .leftJoin("d.donor", "donor")
       .select("COALESCE(SUM(d.amount), 0)", "amount_sum")
       .addSelect("COALESCE(COUNT(d.id), 0)", "count")
       .where("d.is_archived = false")
@@ -239,6 +259,7 @@ export class DashboardAggregateService {
     if (recurringOnly) {
       donationsAggQb = this.applyRecurringDonationFilter(donationsAggQb);
     }
+    this.applyDonationSliceFilters(donationsAggQb, slice);
     const donationsAgg = await donationsAggQb.getRawOne<{
       amount_sum: string;
       count: string;
@@ -250,6 +271,7 @@ export class DashboardAggregateService {
     // Cumulative series by month (donations only)
     let monthRowsQb = this.donationRepo
       .createQueryBuilder("d")
+      .leftJoin("d.donor", "donor")
       .select("DATE_TRUNC('month', d.date)", "month_start")
       .addSelect("COALESCE(SUM(d.amount), 0)", "month_total")
       .where("d.is_archived = false")
@@ -260,6 +282,7 @@ export class DashboardAggregateService {
     if (recurringOnly) {
       monthRowsQb = this.applyRecurringDonationFilter(monthRowsQb);
     }
+    this.applyDonationSliceFilters(monthRowsQb, slice);
     const monthRows = await monthRowsQb.getRawMany<{
       month_start: Date;
       month_total: string;
@@ -296,6 +319,7 @@ export class DashboardAggregateService {
     if (recurringOnly) {
       donorCountsQb = donorCountsQb.andWhere("u.recurring = true");
     }
+    this.applyDonorSliceFilters(donorCountsQb, "u", slice);
     const donorCounts = await donorCountsQb.getRawOne<{
       individual_donors_count: string;
       corporate_donors_count: string;
@@ -303,8 +327,9 @@ export class DashboardAggregateService {
     }>();
 
     // 2b) Recurring donors + installment donations — same date range as donations cards
-    const recurringInstallmentsAgg = await this.recurringDonationRepo
+    const recurringInstallmentsQb = this.recurringDonationRepo
       .createQueryBuilder("rd")
+      .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
       .select("COALESCE(SUM(rd.amount), 0)", "amount_sum")
       .addSelect("COALESCE(COUNT(rd.id), 0)", "count")
       .where("rd.is_archived = false")
@@ -315,12 +340,17 @@ export class DashboardAggregateService {
       .andWhere("COALESCE(rd.paid_at, rd.created_at) BETWEEN :start AND :end", {
         start,
         end,
-      })
-      .getRawOne<{ amount_sum: string; count: string }>();
+      });
+    this.applyRecurringSliceFilters(recurringInstallmentsQb, slice);
+    const recurringInstallmentsAgg = await recurringInstallmentsQb.getRawOne<{
+      amount_sum: string;
+      count: string;
+    }>();
 
     // Recurring donors card = subscriptions with ≥1 completed installment in range
-    const recurringDonorsAgg = await this.recurringDonationRepo
+    const recurringDonorsQb = this.recurringDonationRepo
       .createQueryBuilder("rd")
+      .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
       .select("COALESCE(COUNT(rd.id), 0)", "subscription_count")
       .where("rd.is_archived = false")
       .andWhere("rd.record_type = :subscription", { subscription: "subscription" })
@@ -334,8 +364,11 @@ export class DashboardAggregateService {
             AND COALESCE(inst.paid_at, inst.created_at) BETWEEN :start AND :end
         )`,
         { start, end },
-      )
-      .getRawOne<{ subscription_count: string }>();
+      );
+    this.applyRecurringSliceFilters(recurringDonorsQb, slice);
+    const recurringDonorsAgg = await recurringDonorsQb.getRawOne<{
+      subscription_count: string;
+    }>();
 
     // Both Recurring Donors and Recurring Donations (count) match list
     // filter "Has paid installments" (subscription rows with ≥1 paid installment).
@@ -351,8 +384,9 @@ export class DashboardAggregateService {
 
     // Pending installments: active subscriptions with no completed installment yet
     // (same meaning as Recurring Donations list "pending"), amount = pledged subscription amount
-    const pendingInstallmentsAgg = await this.recurringDonationRepo
+    const pendingInstallmentsQb = this.recurringDonationRepo
       .createQueryBuilder("rd")
+      .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
       .select("COALESCE(SUM(rd.amount), 0)", "amount_sum")
       .where("rd.is_archived = false")
       .andWhere("rd.record_type = :subscription", { subscription: "subscription" })
@@ -368,8 +402,11 @@ export class DashboardAggregateService {
             AND inst.is_archived = false
             AND LOWER(COALESCE(inst.status, '')) IN ('completed', 'paid', 'success')
         )`,
-      )
-      .getRawOne<{ amount_sum: string }>();
+      );
+    this.applyRecurringSliceFilters(pendingInstallmentsQb, slice);
+    const pendingInstallmentsAgg = await pendingInstallmentsQb.getRawOne<{
+      amount_sum: string;
+    }>();
 
     const totalPendingInstallmentsAmount = Number(
       pendingInstallmentsAgg?.amount_sum ?? 0,
@@ -378,16 +415,19 @@ export class DashboardAggregateService {
     // --- Additive Recurring Performance KPIs (do not replace existing cards) ---
 
     // Subscriptions registered in the selected date range
-    const registeredRecurringDonorsCount = await this.recurringDonationRepo
+    const registeredRecurringQb = this.recurringDonationRepo
       .createQueryBuilder("rd")
+      .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
       .where("rd.is_archived = false")
       .andWhere("rd.record_type = :subscription", { subscription: "subscription" })
-      .andWhere("rd.created_at BETWEEN :start AND :end", { start, end })
-      .getCount();
+      .andWhere("rd.created_at BETWEEN :start AND :end", { start, end });
+    this.applyRecurringSliceFilters(registeredRecurringQb, slice);
+    const registeredRecurringDonorsCount = await registeredRecurringQb.getCount();
 
     // Due donors registered in range with no paid installment yet
-    const outstandingDonorsAgg = await this.recurringDonationRepo
+    const outstandingDonorsQb = this.recurringDonationRepo
       .createQueryBuilder("rd")
+      .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
       .select("COALESCE(COUNT(rd.id), 0)", "count")
       .where("rd.is_archived = false")
       .andWhere("rd.record_type = :subscription", { subscription: "subscription" })
@@ -400,28 +440,36 @@ export class DashboardAggregateService {
             AND inst.is_archived = false
             AND LOWER(COALESCE(inst.status, '')) IN ('completed', 'paid', 'success')
         )`,
-      )
-      .getRawOne<{ count: string }>();
+      );
+    this.applyRecurringSliceFilters(outstandingDonorsQb, slice);
+    const outstandingDonorsAgg = await outstandingDonorsQb.getRawOne<{
+      count: string;
+    }>();
 
     const outstandingDonorsCount = Number(outstandingDonorsAgg?.count ?? 0);
 
     // Committed Amount: active subscription pledges registered in range
-    const committedAmountAgg = await this.recurringDonationRepo
+    const committedAmountQb = this.recurringDonationRepo
       .createQueryBuilder("rd")
+      .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
       .select("COALESCE(SUM(rd.amount), 0)", "amount_sum")
       .where("rd.is_archived = false")
       .andWhere("rd.record_type = :subscription", { subscription: "subscription" })
       .andWhere("LOWER(COALESCE(rd.status, '')) IN (:...activeStatuses)", {
         activeStatuses: ["active", "past_due", "trialing"],
       })
-      .andWhere("rd.created_at BETWEEN :start AND :end", { start, end })
-      .getRawOne<{ amount_sum: string }>();
+      .andWhere("rd.created_at BETWEEN :start AND :end", { start, end });
+    this.applyRecurringSliceFilters(committedAmountQb, slice);
+    const committedAmountAgg = await committedAmountQb.getRawOne<{
+      amount_sum: string;
+    }>();
 
     const committedAmount = Number(committedAmountAgg?.amount_sum ?? 0);
 
     // Committed Monthly: normalize each active subscription (in range) to a monthly run-rate
-    const committedMonthlyAgg = await this.recurringDonationRepo
+    const committedMonthlyQb = this.recurringDonationRepo
       .createQueryBuilder("rd")
+      .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
       .select(
         `COALESCE(SUM(
           CASE
@@ -446,8 +494,11 @@ export class DashboardAggregateService {
       .andWhere("LOWER(COALESCE(rd.status, '')) IN (:...activeStatuses)", {
         activeStatuses: ["active", "past_due", "trialing"],
       })
-      .andWhere("rd.created_at BETWEEN :start AND :end", { start, end })
-      .getRawOne<{ amount_sum: string }>();
+      .andWhere("rd.created_at BETWEEN :start AND :end", { start, end });
+    this.applyRecurringSliceFilters(committedMonthlyQb, slice);
+    const committedMonthlyAgg = await committedMonthlyQb.getRawOne<{
+      amount_sum: string;
+    }>();
 
     const committedMonthlyAmount = Math.round(
       Number(committedMonthlyAgg?.amount_sum ?? 0),
@@ -467,8 +518,9 @@ export class DashboardAggregateService {
 
     let thisMonthRecurringCollection = 0;
     if (thisMonthStart <= thisMonthEnd) {
-      const thisMonthCollectionAgg = await this.recurringDonationRepo
+      const thisMonthCollectionQb = this.recurringDonationRepo
         .createQueryBuilder("rd")
+        .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
         .select("COALESCE(SUM(rd.amount), 0)", "amount_sum")
         .where("rd.is_archived = false")
         .andWhere("rd.record_type = :installment", { installment: "installment" })
@@ -478,8 +530,11 @@ export class DashboardAggregateService {
         .andWhere(
           "COALESCE(rd.paid_at, rd.created_at) BETWEEN :thisMonthStart AND :thisMonthEnd",
           { thisMonthStart, thisMonthEnd },
-        )
-        .getRawOne<{ amount_sum: string }>();
+        );
+      this.applyRecurringSliceFilters(thisMonthCollectionQb, slice);
+      const thisMonthCollectionAgg = await thisMonthCollectionQb.getRawOne<{
+        amount_sum: string;
+      }>();
 
       thisMonthRecurringCollection = Number(
         thisMonthCollectionAgg?.amount_sum ?? 0,
@@ -487,8 +542,9 @@ export class DashboardAggregateService {
     }
 
     // 2c) Recurring donations monthly series (installment amounts)
-    const recurringDonationMonthRows = await this.recurringDonationRepo
+    const recurringDonationMonthQb = this.recurringDonationRepo
       .createQueryBuilder("rd")
+      .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
       .select(
         "DATE_TRUNC('month', COALESCE(rd.paid_at, rd.created_at))",
         "month_start",
@@ -504,8 +560,12 @@ export class DashboardAggregateService {
         end,
       })
       .groupBy("month_start")
-      .orderBy("month_start", "ASC")
-      .getRawMany<{ month_start: Date; month_amount: string }>();
+      .orderBy("month_start", "ASC");
+    this.applyRecurringSliceFilters(recurringDonationMonthQb, slice);
+    const recurringDonationMonthRows = await recurringDonationMonthQb.getRawMany<{
+      month_start: Date;
+      month_amount: string;
+    }>();
 
     let recurringDonationsRunning = 0;
     const recurring_donations_series = recurringDonationMonthRows.map((r) => {
@@ -521,8 +581,9 @@ export class DashboardAggregateService {
     });
 
     // 2d) Recurring donors monthly series — paid installments only
-    const recurringDonorMonthRows = await this.recurringDonationRepo
+    const recurringDonorMonthQb = this.recurringDonationRepo
       .createQueryBuilder("rd")
+      .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
       .select(
         "DATE_TRUNC('month', COALESCE(rd.paid_at, rd.created_at))",
         "month_start",
@@ -539,8 +600,12 @@ export class DashboardAggregateService {
         end,
       })
       .groupBy("month_start")
-      .orderBy("month_start", "ASC")
-      .getRawMany<{ month_start: Date; donors_count: string }>();
+      .orderBy("month_start", "ASC");
+    this.applyRecurringSliceFilters(recurringDonorMonthQb, slice);
+    const recurringDonorMonthRows = await recurringDonorMonthQb.getRawMany<{
+      month_start: Date;
+      donors_count: string;
+    }>();
 
     let recurringDonorsRunning = 0;
     const recurring_donors_series = recurringDonorMonthRows.map((r) => {
@@ -566,16 +631,24 @@ export class DashboardAggregateService {
     let inKindDonationsAmount = 0;
 
     if (!recurringOnly) {
-      activeDonationBoxesCount = await this.donationBoxRepo.count({
-        where: { is_archived: false, is_active: true, status: BoxStatus.ACTIVE },
-      });
+      const activeBoxesQb = this.donationBoxRepo
+        .createQueryBuilder("box")
+        .where("box.is_archived = false")
+        .andWhere("box.is_active = true")
+        .andWhere("box.status = :boxStatus", { boxStatus: BoxStatus.ACTIVE });
+      this.applyBoxSliceFilters(activeBoxesQb, "box", slice);
+      activeDonationBoxesCount = await activeBoxesQb.getCount();
 
-      const donationBoxAgg = await this.donationBoxDonationRepo
+      const donationBoxAggQb = this.donationBoxDonationRepo
         .createQueryBuilder("b")
+        .leftJoin("b.donation_box", "box")
         .select("COALESCE(SUM(b.collection_amount), 0)", "amount_sum")
         .where("b.is_archived = false")
-        .andWhere("b.collection_date BETWEEN :start AND :end", { start, end })
-        .getRawOne<{ amount_sum: string }>();
+        .andWhere("b.collection_date BETWEEN :start AND :end", { start, end });
+      this.applyBoxCollectionSliceFilters(donationBoxAggQb, slice);
+      const donationBoxAgg = await donationBoxAggQb.getRawOne<{
+        amount_sum: string;
+      }>();
 
       donationBoxDonationsAmount = Number(donationBoxAgg?.amount_sum ?? 0);
 
@@ -649,6 +722,7 @@ export class DashboardAggregateService {
         .where("d.is_archived = false")
         .andWhere("LOWER(d.status) = :status", { status: COMPLETED_STATUS })
         .andWhere("d.date BETWEEN :start AND :end", { start, end });
+      this.applyDonationSliceFilters(channelQb, slice);
 
       this.logger.log(
         `[COMPARE][dashboard Online/channels]\nSQL:\n${channelQb.getQuery()}\nPARAMS: ${JSON.stringify(channelQb.getParameters())}\nperiod: ${JSON.stringify({
@@ -665,7 +739,9 @@ export class DashboardAggregateService {
       }>();
 
       csrDonationsAmount = Number(channelAgg?.csr_amount ?? 0);
-      onlineDonationsAmount = Number(channelAgg?.online_amount ?? 0);
+      onlineDonationsAmount = hideOnline
+        ? 0
+        : Number(channelAgg?.online_amount ?? 0);
       offlineDonationsAmount = Number(channelAgg?.offline_amount ?? 0);
       inKindDonationsAmount = Number(channelAgg?.in_kind_amount ?? 0);
 
@@ -722,6 +798,7 @@ export class DashboardAggregateService {
 
     return {
       cards,
+      hide_online: hideOnline,
       period: {
         start: this.toDateOnly(start),
         end: this.toDateOnly(end),
@@ -822,6 +899,10 @@ export class DashboardAggregateService {
     page?: number;
     pageSize?: number;
     recurring_only?: boolean;
+    region_id?: number;
+    district_id?: number;
+    city_id?: number;
+    user_id?: number;
   }) {
     const card = String(query.card || "").trim();
     if (!card) throw new Error("card is required");
@@ -831,6 +912,7 @@ export class DashboardAggregateService {
     const offset = (page - 1) * pageSize;
     const { start, end } = this.resolveFundraisingWindow(query);
     const recurringOnly = query.recurring_only === true;
+    const slice = await this.resolveFundraisingSlice(query);
     const { inKindExpr, onlineExpr, isCsrExpr, notCsrExpr } =
       this.channelExprs();
     const donorName = this.donorNameSql("donor");
@@ -1007,6 +1089,9 @@ export class DashboardAggregateService {
       if (recurringOnly) {
         throw new Error("This card is not available on recurring-only dashboard");
       }
+      if (card === "online_donations_amount" && slice.geo.active) {
+        return pack("donation", donationColumns, [], 0, 0, "Total collection");
+      }
       const whereExtra = donationChannelWhere[card];
       const baseQb = () => {
         let qb = this.donationRepo
@@ -1016,6 +1101,7 @@ export class DashboardAggregateService {
           .andWhere("LOWER(d.status) = :status", { status: COMPLETED_STATUS })
           .andWhere("d.date BETWEEN :start AND :end", { start, end })
           .andWhere(whereExtra);
+        this.applyDonationSliceFilters(qb, slice);
         return qb;
       };
 
@@ -1051,15 +1137,20 @@ export class DashboardAggregateService {
 
     // ── Donation box collections ──────────────────────────────────────
     if (card === "donation_box_donations_amount") {
-      const countRow = await this.donationBoxDonationRepo
+      const boxCountQb = this.donationBoxDonationRepo
         .createQueryBuilder("b")
+        .leftJoin("b.donation_box", "box")
         .select("COUNT(b.id)", "cnt")
         .addSelect("COALESCE(SUM(b.collection_amount), 0)", "total_amount")
         .where("b.is_archived = false")
-        .andWhere("b.collection_date BETWEEN :start AND :end", { start, end })
-        .getRawOne<{ cnt: string; total_amount: string }>();
+        .andWhere("b.collection_date BETWEEN :start AND :end", { start, end });
+      this.applyBoxCollectionSliceFilters(boxCountQb, slice);
+      const countRow = await boxCountQb.getRawOne<{
+        cnt: string;
+        total_amount: string;
+      }>();
 
-      const rows = await this.donationBoxDonationRepo
+      const boxRowsQb = this.donationBoxDonationRepo
         .createQueryBuilder("b")
         .leftJoin("b.donation_box", "box")
         .select("b.id", "id")
@@ -1074,8 +1165,9 @@ export class DashboardAggregateService {
         .orderBy("b.collection_date", "DESC")
         .addOrderBy("b.id", "DESC")
         .offset(offset)
-        .limit(pageSize)
-        .getRawMany();
+        .limit(pageSize);
+      this.applyBoxCollectionSliceFilters(boxRowsQb, slice);
+      const rows = await boxRowsQb.getRawMany();
 
       return pack(
         "box_collection",
@@ -1133,8 +1225,9 @@ export class DashboardAggregateService {
         return pack("installment", donationColumns, [], 0, 0);
       }
 
-      const countRow = await this.recurringDonationRepo
+      const installmentCountQb = this.recurringDonationRepo
         .createQueryBuilder("rd")
+        .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
         .select("COUNT(rd.id)", "cnt")
         .addSelect("COALESCE(SUM(rd.amount), 0)", "total_amount")
         .where("rd.is_archived = false")
@@ -1145,10 +1238,14 @@ export class DashboardAggregateService {
         .andWhere(
           "COALESCE(rd.paid_at, rd.created_at) BETWEEN :start AND :end",
           { start: rangeStart, end: rangeEnd },
-        )
-        .getRawOne<{ cnt: string; total_amount: string }>();
+        );
+      this.applyRecurringSliceFilters(installmentCountQb, slice);
+      const countRow = await installmentCountQb.getRawOne<{
+        cnt: string;
+        total_amount: string;
+      }>();
 
-      const rows = await this.recurringDonationRepo
+      const installmentRowsQb = this.recurringDonationRepo
         .createQueryBuilder("rd")
         .leftJoin(Donor, "donor", "donor.id = rd.donor_id")
         .select("rd.id", "id")
@@ -1172,8 +1269,9 @@ export class DashboardAggregateService {
         .orderBy("COALESCE(rd.paid_at, rd.created_at)", "DESC")
         .addOrderBy("rd.id", "DESC")
         .offset(offset)
-        .limit(pageSize)
-        .getRawMany();
+        .limit(pageSize);
+      this.applyRecurringSliceFilters(installmentRowsQb, slice);
+      const rows = await installmentRowsQb.getRawMany();
 
       return pack(
         "installment",
@@ -1218,6 +1316,7 @@ export class DashboardAggregateService {
           qb = qb.andWhere("donor.multi_time_donor = true");
         }
         if (recurringOnly) qb = qb.andWhere("donor.recurring = true");
+        this.applyDonorSliceFilters(qb, "donor", slice);
         return qb;
       };
 
@@ -1330,6 +1429,7 @@ export class DashboardAggregateService {
             })
             .andWhere("rd.created_at BETWEEN :start AND :end", { start, end });
         }
+        this.applyRecurringSliceFilters(qb, slice);
         return qb;
       };
 
@@ -1395,14 +1495,14 @@ export class DashboardAggregateService {
 
     // ── Active boxes / events / campaigns ─────────────────────────────
     if (card === "active_donation_boxes_count") {
-      const totalItems = await this.donationBoxRepo.count({
-        where: {
-          is_archived: false,
-          is_active: true,
-          status: BoxStatus.ACTIVE,
-        },
-      });
-      const rows = await this.donationBoxRepo
+      const boxCountQb = this.donationBoxRepo
+        .createQueryBuilder("box")
+        .where("box.is_archived = false")
+        .andWhere("box.is_active = true")
+        .andWhere("box.status = :status", { status: BoxStatus.ACTIVE });
+      this.applyBoxSliceFilters(boxCountQb, "box", slice);
+      const totalItems = await boxCountQb.getCount();
+      const boxRowsQb = this.donationBoxRepo
         .createQueryBuilder("box")
         .select("box.id", "box_id")
         .addSelect("box.box_id_no", "box_code")
@@ -1414,8 +1514,9 @@ export class DashboardAggregateService {
         .andWhere("box.status = :status", { status: BoxStatus.ACTIVE })
         .orderBy("box.id", "DESC")
         .offset(offset)
-        .limit(pageSize)
-        .getRawMany();
+        .limit(pageSize);
+      this.applyBoxSliceFilters(boxRowsQb, "box", slice);
+      const rows = await boxRowsQb.getRawMany();
 
       return pack(
         "box",
@@ -1558,5 +1659,314 @@ export class DashboardAggregateService {
         recurringDonorsAgg?.subscription_count ?? 0,
       ),
     };
+  }
+
+  async getFundraisingFilterOptions() {
+    const [regions, districts, cities, users] = await Promise.all([
+      this.regionRepo.find({
+        where: { is_active: true },
+        select: ["id", "name"],
+        order: { name: "ASC" },
+      }),
+      this.districtRepo.find({
+        where: { is_active: true },
+        select: ["id", "name", "region_id"],
+        order: { name: "ASC" },
+      }),
+      this.cityRepo.find({
+        where: { is_active: true },
+        select: ["id", "name", "district_id", "region_id"],
+        order: { name: "ASC" },
+      }),
+      this.userRepo
+        .createQueryBuilder("user")
+        .select([
+          "user.id",
+          "user.first_name",
+          "user.last_name",
+          "user.email",
+          "user.department",
+        ])
+        .where("user.department = :department", {
+          department: Department.FUND_RAISING,
+        })
+        .andWhere("user.is_archived = :archived", { archived: false })
+        .orderBy("user.first_name", "ASC")
+        .addOrderBy("user.last_name", "ASC")
+        .getMany(),
+    ]);
+
+    return {
+      regions: regions.map((r) => ({ id: r.id, name: r.name })),
+      districts: districts.map((d) => ({
+        id: d.id,
+        name: d.name,
+        region_id: d.region_id,
+      })),
+      cities: cities.map((c) => ({
+        id: c.id,
+        name: c.name,
+        district_id: c.district_id,
+        region_id: c.region_id,
+      })),
+      users: users
+        .filter((u) => u.department === Department.FUND_RAISING)
+        .map((u) => ({
+          id: u.id,
+          name:
+            [u.first_name, u.last_name].filter(Boolean).join(" ").trim() ||
+            u.email ||
+            `User #${u.id}`,
+          department: u.department,
+        })),
+    };
+  }
+
+  private toPositiveId(value: unknown): number | null {
+    const n = Number(value);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+
+  private normalizePlace(value: string | null | undefined): string {
+    return String(value || "")
+      .trim()
+      .toLowerCase();
+  }
+
+  private async resolveFundraisingSlice(query: {
+    region_id?: number;
+    district_id?: number;
+    city_id?: number;
+    user_id?: number;
+  }): Promise<{
+    userId: number | null;
+    geo: {
+      active: boolean;
+      cityIds: number[];
+      cityNames: string[];
+      placeNames: string[];
+    };
+  }> {
+    const requestedUserId = this.toPositiveId(query.user_id);
+    let userId: number | null = null;
+    if (requestedUserId) {
+      const fundRaisingUser = await this.userRepo.findOne({
+        where: {
+          id: requestedUserId,
+          department: Department.FUND_RAISING,
+          is_archived: false,
+        },
+        select: ["id"],
+      });
+      userId = fundRaisingUser?.id ?? null;
+    }
+    const cityId = this.toPositiveId(query.city_id);
+    const districtId = this.toPositiveId(query.district_id);
+    const regionId = this.toPositiveId(query.region_id);
+    const geo = {
+      active: Boolean(cityId || districtId || regionId),
+      cityIds: [] as number[],
+      cityNames: [] as string[],
+      placeNames: [] as string[],
+    };
+
+    if (!geo.active) {
+      return { userId, geo };
+    }
+
+    let cities: City[] = [];
+    const placeNames = new Set<string>();
+
+    if (cityId) {
+      const city = await this.cityRepo.findOne({
+        where: { id: cityId, is_active: true },
+      });
+      if (city) {
+        cities = [city];
+        placeNames.add(this.normalizePlace(city.name));
+      }
+    } else if (districtId) {
+      const district = await this.districtRepo.findOne({
+        where: { id: districtId, is_active: true },
+      });
+      if (district) placeNames.add(this.normalizePlace(district.name));
+      cities = await this.cityRepo.find({
+        where: { district_id: districtId, is_active: true },
+      });
+    } else if (regionId) {
+      const region = await this.regionRepo.findOne({
+        where: { id: regionId, is_active: true },
+      });
+      if (region) placeNames.add(this.normalizePlace(region.name));
+      cities = await this.cityRepo.find({
+        where: { region_id: regionId, is_active: true },
+      });
+      const districts = await this.districtRepo.find({
+        where: { region_id: regionId, is_active: true },
+        select: ["id", "name"],
+      });
+      districts.forEach((d) => placeNames.add(this.normalizePlace(d.name)));
+    }
+
+    cities.forEach((c) => {
+      geo.cityIds.push(c.id);
+      const name = this.normalizePlace(c.name);
+      if (name) {
+        geo.cityNames.push(name);
+        placeNames.add(name);
+      }
+    });
+    geo.cityNames = Array.from(new Set(geo.cityNames));
+    geo.placeNames = Array.from(placeNames).filter(Boolean);
+    return { userId, geo };
+  }
+
+  private applyDonationSliceFilters<T>(
+    qb: SelectQueryBuilder<T>,
+    slice: Awaited<ReturnType<DashboardAggregateService["resolveFundraisingSlice"]>>,
+  ): void {
+    if (slice.userId) {
+      qb.andWhere("d.created_by = :sliceUserId", { sliceUserId: slice.userId });
+    }
+    if (!slice.geo.active) return;
+
+    qb.andWhere("LOWER(COALESCE(d.donation_source, '')) != :websiteSource", {
+      websiteSource: "website",
+    });
+
+    if (!slice.geo.cityNames.length && !slice.geo.placeNames.length) {
+      qb.andWhere("1 = 0");
+      return;
+    }
+
+    qb.andWhere(
+      new Brackets((outer) => {
+        if (slice.geo.cityNames.length) {
+          outer.orWhere(
+            "LOWER(TRIM(COALESCE(d.city, ''))) IN (:...sliceCityNames)",
+            { sliceCityNames: slice.geo.cityNames },
+          );
+          outer.orWhere(
+            "LOWER(TRIM(COALESCE(donor.city, ''))) IN (:...sliceCityNames)",
+            { sliceCityNames: slice.geo.cityNames },
+          );
+        }
+        slice.geo.placeNames.forEach((name, index) => {
+          outer.orWhere(
+            `LOWER(COALESCE(d.geo_search, '')) LIKE :slicePlace${index}`,
+            { [`slicePlace${index}`]: `%${name}%` },
+          );
+          outer.orWhere(
+            `LOWER(COALESCE(donor.geo_search, '')) LIKE :slicePlace${index}`,
+            { [`slicePlace${index}`]: `%${name}%` },
+          );
+        });
+      }),
+    );
+  }
+
+  private applyDonorSliceFilters<T>(
+    qb: SelectQueryBuilder<T>,
+    alias: string,
+    slice: Awaited<ReturnType<DashboardAggregateService["resolveFundraisingSlice"]>>,
+  ): void {
+    if (slice.userId) {
+      qb.andWhere(
+        new Brackets((outer) => {
+          outer.orWhere(`${alias}.created_by = :sliceUserId`, {
+            sliceUserId: slice.userId,
+          });
+          outer.orWhere(`${alias}.assigned_to = :sliceUserId`, {
+            sliceUserId: slice.userId,
+          });
+        }),
+      );
+    }
+    if (!slice.geo.active) return;
+    if (!slice.geo.cityNames.length && !slice.geo.placeNames.length) {
+      qb.andWhere("1 = 0");
+      return;
+    }
+    qb.andWhere(
+      new Brackets((outer) => {
+        if (slice.geo.cityNames.length) {
+          outer.orWhere(
+            `LOWER(TRIM(COALESCE(${alias}.city, ''))) IN (:...sliceCityNames)`,
+            { sliceCityNames: slice.geo.cityNames },
+          );
+        }
+        slice.geo.placeNames.forEach((name, index) => {
+          outer.orWhere(
+            `LOWER(COALESCE(${alias}.geo_search, '')) LIKE :sliceDonorPlace${index}`,
+            { [`sliceDonorPlace${index}`]: `%${name}%` },
+          );
+        });
+      }),
+    );
+  }
+
+  private applyRecurringSliceFilters<T>(
+    qb: SelectQueryBuilder<T>,
+    slice: Awaited<ReturnType<DashboardAggregateService["resolveFundraisingSlice"]>>,
+  ): void {
+    if (slice.userId) {
+      qb.andWhere(
+        new Brackets((outer) => {
+          outer.orWhere("rd.created_by = :sliceUserId", {
+            sliceUserId: slice.userId,
+          });
+          outer.orWhere("donor.assigned_to = :sliceUserId", {
+            sliceUserId: slice.userId,
+          });
+          outer.orWhere("donor.created_by = :sliceUserId", {
+            sliceUserId: slice.userId,
+          });
+        }),
+      );
+    }
+    if (!slice.geo.active) return;
+    this.applyDonorSliceFilters(qb, "donor", {
+      ...slice,
+      userId: null,
+    });
+  }
+
+  private applyBoxSliceFilters<T>(
+    qb: SelectQueryBuilder<T>,
+    alias: string,
+    slice: Awaited<ReturnType<DashboardAggregateService["resolveFundraisingSlice"]>>,
+  ): void {
+    if (slice.userId) {
+      qb.andWhere(`${alias}.created_by = :sliceUserId`, {
+        sliceUserId: slice.userId,
+      });
+    }
+    if (!slice.geo.active) return;
+    if (!slice.geo.cityIds.length) {
+      qb.andWhere("1 = 0");
+      return;
+    }
+    qb.andWhere(`${alias}.city_id IN (:...sliceCityIds)`, {
+      sliceCityIds: slice.geo.cityIds,
+    });
+  }
+
+  private applyBoxCollectionSliceFilters<T>(
+    qb: SelectQueryBuilder<T>,
+    slice: Awaited<ReturnType<DashboardAggregateService["resolveFundraisingSlice"]>>,
+  ): void {
+    if (slice.userId) {
+      qb.andWhere("b.collected_by_id = :sliceUserId", {
+        sliceUserId: slice.userId,
+      });
+    }
+    if (!slice.geo.active) return;
+    if (!slice.geo.cityIds.length) {
+      qb.andWhere("1 = 0");
+      return;
+    }
+    qb.andWhere("box.city_id IN (:...sliceCityIds)", {
+      sliceCityIds: slice.geo.cityIds,
+    });
   }
 }

@@ -205,6 +205,7 @@ export const AID_AUDIT_VIEW_GUARD = [
 export const AID_DISBURSEMENTS_LIST_GUARD = [
   ...disb("list_view"),
   ...disb("view"),
+  ...disb("update"),
   ...disb("deliver"),
   ...apps("deliver"),
   ...apps("list_view"),
@@ -215,6 +216,7 @@ export const AID_DISBURSEMENTS_LIST_GUARD = [
 export const AID_DISBURSEMENTS_VIEW_GUARD = [
   ...disb("view"),
   ...disb("list_view"),
+  ...disb("update"),
   ...disb("deliver"),
   ...apps("deliver"),
   ...apps("view"),

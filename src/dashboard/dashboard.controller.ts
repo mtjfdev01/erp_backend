@@ -51,6 +51,10 @@ export class DashboardController {
         date: query.date,
         start_date: query.start_date,
         end_date: query.end_date,
+        region_id: query.region_id,
+        district_id: query.district_id,
+        city_id: query.city_id,
+        user_id: query.user_id,
       });
       return res.status(HttpStatus.OK).json({
         success: true,
@@ -60,6 +64,38 @@ export class DashboardController {
     } catch (error: any) {
       this.logger.error(
         `fundraising-overview failed query=${JSON.stringify(query)}: ${error?.message || error}`,
+        error?.stack,
+      );
+      return res.status(HttpStatus.BAD_REQUEST).json({
+        success: false,
+        message: error.message,
+        data: null,
+      });
+    }
+  }
+
+  /**
+   * GET /dashboard/fundraising-overview/filters
+   * Region / district / city / user options for the fundraising dashboard.
+   */
+  @Get("fundraising-overview/filters")
+  @RequiredPermissions([
+    "dms.dashboard.view",
+    "fund_raising.dashboard.view",
+    "super_admin",
+    "fund_raising_manager",
+  ])
+  async getFundraisingOverviewFilters(@Res() res: Response) {
+    try {
+      const data = await this.aggregateService.getFundraisingFilterOptions();
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        message: "Fundraising dashboard filters retrieved",
+        data,
+      });
+    } catch (error: any) {
+      this.logger.error(
+        `fundraising-overview/filters failed: ${error?.message || error}`,
         error?.stack,
       );
       return res.status(HttpStatus.BAD_REQUEST).json({
@@ -96,6 +132,10 @@ export class DashboardController {
         page: query.page,
         pageSize: query.pageSize,
         recurring_only: query.recurring_only,
+        region_id: query.region_id,
+        district_id: query.district_id,
+        city_id: query.city_id,
+        user_id: query.user_id,
       });
       return res.status(HttpStatus.OK).json({
         success: true,
@@ -141,6 +181,10 @@ export class DashboardController {
         start_date: query.start_date,
         end_date: query.end_date,
         recurring_only: true,
+        region_id: query.region_id,
+        district_id: query.district_id,
+        city_id: query.city_id,
+        user_id: query.user_id,
       });
       return res.status(HttpStatus.OK).json({
         success: true,

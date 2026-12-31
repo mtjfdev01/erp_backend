@@ -492,7 +492,7 @@ export class UserPerformanceService {
 
     const donationMonthlyRows = await this.donationRepository
       .createQueryBuilder("donation")
-      .select("TO_CHAR(donation.created_at, 'YYYY-MM')", "month")
+      .select("TO_CHAR(donation.date, 'YYYY-MM')", "month")
       .addSelect("COUNT(donation.id)", "count")
       .addSelect(
         "COALESCE(SUM(COALESCE(donation.paid_amount, donation.amount, 0)), 0)",
@@ -500,7 +500,7 @@ export class UserPerformanceService {
       )
       .where("donation.created_by = :userId", { userId })
       .andWhere("donation.is_archived = :archived", { archived: false })
-      .andWhere("donation.created_at >= :since", { since })
+      .andWhere("donation.date >= :since", { since })
       .groupBy("month")
       .orderBy("month", "ASC")
       .getRawMany();

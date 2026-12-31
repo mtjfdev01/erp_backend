@@ -11,7 +11,6 @@ import {
 import { EmailService } from "../../email/email.service";
 import {
   APP_TIMEZONE,
-  sqlDateOrCreatedAtBetweenPktDays,
   sqlUtcTimestampCoalesceAsPktDate,
 } from "../../utils/pakistan-time.util";
 
@@ -639,13 +638,11 @@ export class DonationsReportService {
       const startDateStr = this.formatDateForQuery(period.startDate);
       const endDateStr = this.formatDateForQuery(period.endDate);
 
-      // Business `date` OR Asia/Karachi day of created_at (covers UTC CURRENT_DATE stamp slip)
+      // Filter on donation.date (business donation day), not created/completed timestamps.
       const baseQuery = this.donationRepository
         .createQueryBuilder("donation")
-        .where(
-          sqlDateOrCreatedAtBetweenPktDays("donation", "startDate", "endDate"),
-          { startDate: startDateStr, endDate: endDateStr },
-        );
+        .where("donation.date >= :startDate", { startDate: startDateStr })
+        .andWhere("donation.date <= :endDate", { endDate: endDateStr });
 
       // Get all donations in period
       const allDonations = await baseQuery.getMany();

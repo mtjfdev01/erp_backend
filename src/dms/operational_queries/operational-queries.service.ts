@@ -40,6 +40,7 @@ export interface OperationalQueryListParams {
   pageSize?: number;
   search?: string;
   include_notices?: boolean | string;
+  initiative_id?: number;
 }
 
 @Injectable()
@@ -68,6 +69,11 @@ export class OperationalQueriesService {
   private userId(user?: { id?: number } | null): number | null {
     const id = Number(user?.id);
     return Number.isFinite(id) && id > 0 ? id : null;
+  }
+
+  private optionalInitiativeId(value: unknown): number | null {
+    const id = Number(value);
+    return Number.isInteger(id) && id > 0 ? id : null;
   }
 
   private uniqueIds(ids: Array<number | null | undefined>): number[] {
@@ -183,6 +189,8 @@ export class OperationalQueriesService {
         requestedById: requesterId,
         notificationLink: "/dms/operational-queries/view/{query_id}",
         managerNotificationLink: "/dms/operational-queries/view/{query_id}",
+        initiativeId: dto.initiative_id,
+        waitingOnVendor: dto.waiting_on_vendor,
       });
       if (!notice) {
         throw new BadRequestException(
@@ -280,6 +288,8 @@ export class OperationalQueriesService {
       notify_user_ids: routing.notifyUserIds,
       status: OperationalQueryStatus.PENDING,
       created_by: { id: requesterId } as any,
+      initiative_id: this.optionalInitiativeId(normalizedDto.initiative_id),
+      waiting_on_vendor: Boolean(normalizedDto.waiting_on_vendor),
     });
 
     const saved = await this.queryRepo.save(row);
@@ -569,6 +579,11 @@ export class OperationalQueriesService {
     }
     if (params.action) {
       qb.andWhere("q.action = :action", { action: params.action });
+    }
+    if (params.initiative_id) {
+      qb.andWhere("q.initiative_id = :initiativeId", {
+        initiativeId: Number(params.initiative_id),
+      });
     }
 
     if (params.scope === "mine" && userId) {
@@ -972,6 +987,8 @@ export class OperationalQueriesService {
     notificationLink?: string;
     /** Manager record-view link override */
     managerNotificationLink?: string;
+    initiativeId?: number | null;
+    waitingOnVendor?: boolean;
   }): Promise<OperationalQuery | null> {
     const workflow = getWorkflow(params.subjectType, params.action);
     if (!workflow || !isInformativeKind(workflow.kind)) {
@@ -1035,6 +1052,8 @@ export class OperationalQueriesService {
       status: OperationalQueryStatus.CLOSED,
       decided_at: new Date(),
       created_by: { id: requesterId } as any,
+      initiative_id: this.optionalInitiativeId(params.initiativeId),
+      waiting_on_vendor: Boolean(params.waitingOnVendor),
     });
 
     const saved = await this.queryRepo.save(row);

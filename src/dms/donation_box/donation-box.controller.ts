@@ -61,20 +61,6 @@ export class DonationBoxController {
     @CurrentUser() currentUser: any,
   ) {
     try {
-      // Geographic access check on the city being assigned
-      if (createDonationBoxDto.city_id || createDonationBoxDto.route_id) {
-        await this.checkGeographicAccess(
-          currentUser.id,
-          {
-            city_id: createDonationBoxDto.city_id,
-            route_id: createDonationBoxDto.route_id,
-            landmark_marketplace: createDonationBoxDto.landmark_marketplace,
-          },
-          currentUser.role,
-          currentUser,
-        );
-      }
-
       const result = await this.donationBoxService.create(
         createDonationBoxDto,
         currentUser,

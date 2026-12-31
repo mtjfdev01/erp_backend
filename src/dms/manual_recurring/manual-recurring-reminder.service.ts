@@ -1460,7 +1460,9 @@ export class ManualRecurringReminderService {
         .createQueryBuilder("rd")
         .where("rd.record_type = :type", { type: "subscription" })
         .andWhere("rd.is_archived = false")
-        .andWhere("rd.status = :status", { status: "active" })
+        .andWhere("LOWER(COALESCE(rd.status, '')) = :status", {
+          status: "active",
+        })
         .andWhere("rd.stripe_subscription_id IS NULL")
         .andWhere("rd.billing_interval = :interval", {
           interval: billingInterval,
@@ -1469,8 +1471,25 @@ export class ManualRecurringReminderService {
         .orderBy("rd.id", "ASC")
         .getMany();
 
-      for (const row of rows) {
+      for (const loaded of rows) {
         scanned += 1;
+
+        // Re-check live status so a subscription cancelled after the batch load is skipped.
+        const row = await this.stripeRecurringRepo.findOne({
+          where: { id: loaded.id },
+        });
+        const liveStatus = String(row?.status || "")
+          .trim()
+          .toLowerCase();
+        if (
+          !row ||
+          row.is_archived ||
+          liveStatus !== "active" ||
+          row.stripe_subscription_id
+        ) {
+          skipped += 1;
+          continue;
+        }
 
         if (row.initial_donation_id) {
           const initial = await this.donationRepo.findOne({
@@ -1595,7 +1614,7 @@ export class ManualRecurringReminderService {
             statuses: ["completed", "paid", "success"],
           })
           .andWhere("d.is_archived = false")
-          .andWhere("d.created_at >= :start AND d.created_at < :end", {
+          .andWhere("d.date >= :start AND d.date < :end", {
             start: periodBounds.start,
             end: periodBounds.end,
           })

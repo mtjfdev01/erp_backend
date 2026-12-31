@@ -1030,11 +1030,12 @@ export class CompleteVerificationAidApplicationDto {
   verification_notes?: string | null;
 }
 
-/** Approve draft → submitted; must assign a program or health department user. */
+/** Approve draft → submitted; assignment required except Health skip. */
 export class ApproveDraftAidApplicationDto {
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
-  assigned_to_user_id: number;
+  assigned_to_user_id?: number | null;
 }
 
 /**
@@ -1249,6 +1250,11 @@ export class SetAidMissingDocumentsDto {
   @IsArray()
   @IsString({ each: true })
   missing_documents: string[];
+}
+
+export class SetAidOutcomeCallDto {
+  @IsBoolean()
+  outcome_call_made: boolean;
 }
 
 export class CreateAidDisbursementPlanDto {

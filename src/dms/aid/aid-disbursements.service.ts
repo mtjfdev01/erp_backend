@@ -9,7 +9,6 @@ import { User } from "../../users/user.entity";
 import {
   AidApplicationStatus,
   AidDeliveryStatus,
-  AidDisbursementMode,
   AidDisbursementRecipientType,
   AidDisbursementStatus,
 } from "./aid.enums";
@@ -242,6 +241,25 @@ export class AidDisbursementsService {
 
   async createPlan(dto: CreateAidDisbursementPlanDto, user?: User) {
     return this.ensurePlan(dto.application_id, user, dto);
+  }
+
+  /**
+   * Health skip close: create the plan and mark every installment delivered.
+   */
+  async closeSkippedHealthAsDisbursed(applicationId: number, user?: User) {
+    await this.ensurePlan(applicationId, user);
+    const rows = await this.disbRepo.find({
+      where: { application_id: applicationId, is_archived: false },
+    });
+    const now = new Date();
+    for (const row of rows) {
+      row.status = AidDisbursementStatus.DELIVERED;
+      row.delivered_at = now;
+      row.delivered_by_id = user?.id ?? null;
+      row.updated_by = user || null;
+    }
+    if (rows.length) await this.disbRepo.save(rows);
+    await this.syncApplicationDelivery(applicationId, user);
   }
 
   async ensureEligiblePlans(user?: User) {
@@ -607,16 +625,6 @@ export class AidDisbursementsService {
     }
     if (!dto.mode) {
       throw new BadRequestException("Mode is required");
-    }
-    if (
-      (dto.mode === AidDisbursementMode.IN_KIND_STORE ||
-        dto.mode === AidDisbursementMode.LAB_VOUCHER ||
-        dto.mode === AidDisbursementMode.CASH) &&
-      !String(dto.reference_no || "").trim()
-    ) {
-      throw new BadRequestException(
-        "Store issue / voucher / MR number is required for this mode",
-      );
     }
     if (!dto.has_proof) {
       throw new BadRequestException("At least one proof upload is required");
