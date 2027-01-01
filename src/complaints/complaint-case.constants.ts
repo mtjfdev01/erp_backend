@@ -13,7 +13,8 @@ export const COMPLAINT_WORKFLOW_STATUS_OPTIONS: {
   { value: ComplaintWorkflowStatus.DECISION_MADE, label: "Decision Made" },
   { value: ComplaintWorkflowStatus.RESOLVED, label: "Resolved" },
   { value: ComplaintWorkflowStatus.CLOSED, label: "Closed" },
-  { value: ComplaintWorkflowStatus.CLOSED_REJECTED, label: "Closed / Rejected" },
+  { value: ComplaintWorkflowStatus.CLOSED_REJECTED, label: "Rejected" },
+  { value: ComplaintWorkflowStatus.CANCELLED, label: "Cancelled" },
 ];
 
 /** Map legacy DB values to the current workflow (for display / migration). */

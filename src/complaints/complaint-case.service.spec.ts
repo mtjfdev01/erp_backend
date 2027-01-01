@@ -1,10 +1,11 @@
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
-import { Repository } from "typeorm";
+import { Brackets, Repository } from "typeorm";
 import { User, UserRole, Department } from "../users/user.entity";
 import {
   Complaint,
   ComplaintCategory,
   ComplaintKind,
+  ComplaintStatus,
   ComplaintWorkflowStatus,
 } from "./entities/complaint.entity";
 jest.mock("../notifications/notifications.service", () => ({
@@ -59,6 +60,11 @@ describe("ComplaintCaseService.updateCase", () => {
         }),
       } as any,
       { create: jest.fn() } as any,
+      {
+        getAllReportIds: jest.fn().mockResolvedValue([]),
+        getDepartmentUserIds: jest.fn().mockResolvedValue([user.id]),
+      } as any,
+      { findIssueSummaryIfAccessible: jest.fn().mockResolvedValue(null) } as any,
     );
     jest.spyOn(service, "findOne").mockResolvedValue(complaint);
     return { service, complaintRepo };
@@ -204,6 +210,72 @@ describe("ComplaintCaseService.updateCase", () => {
     );
   });
 
+  it("resolves a complaint and closes the shared complaint record", async () => {
+    const assignedComplaint = {
+      ...complaint,
+      created_by_id: 22,
+      reported_by_id: 22,
+      investigator_ids: [user.id],
+      resolution_summary: null,
+      completed_date: null,
+      status: ComplaintStatus.IN_PROGRESS,
+    } as Complaint;
+    const { service, complaintRepo } = createService(
+      jest.fn().mockResolvedValue(assignedComplaint),
+    );
+    jest.spyOn(service as any, "getCasePermissions").mockResolvedValue({
+      canUpdateStatus: false,
+    });
+    jest.spyOn(service as any, "assertCanView").mockResolvedValue(undefined);
+
+    await service.updateWorkflowStatus(
+      assignedComplaint.id,
+      {
+        status: ComplaintWorkflowStatus.RESOLVED,
+        resolution_summary: "  Reviewed and resolved  ",
+      },
+      user,
+    );
+
+    expect(complaintRepo.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        complaint_workflow_status: ComplaintWorkflowStatus.RESOLVED,
+        status: ComplaintStatus.CLOSED,
+        resolution_summary: "Reviewed and resolved",
+        completed_date: expect.any(Date),
+      }),
+    );
+  });
+
+  it("cancels a complaint and marks the shared complaint record cancelled", async () => {
+    const assignedComplaint = {
+      ...complaint,
+      created_by_id: 22,
+      reported_by_id: 22,
+      investigator_ids: [user.id],
+      completed_date: null,
+      status: ComplaintStatus.IN_PROGRESS,
+    } as Complaint;
+    const { service, complaintRepo } = createService(
+      jest.fn().mockResolvedValue(assignedComplaint),
+    );
+    jest.spyOn(service as any, "assertCanView").mockResolvedValue(undefined);
+
+    await service.updateWorkflowStatus(
+      assignedComplaint.id,
+      { status: ComplaintWorkflowStatus.CANCELLED },
+      user,
+    );
+
+    expect(complaintRepo.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        complaint_workflow_status: ComplaintWorkflowStatus.CANCELLED,
+        status: ComplaintStatus.CANCELLED,
+        completed_date: expect.any(Date),
+      }),
+    );
+  });
+
   it("does not allow a complainant to update complaint status", async () => {
     const { service, complaintRepo } = createService(
       jest.fn().mockResolvedValue(complaint),
@@ -221,12 +293,286 @@ describe("ComplaintCaseService.updateCase", () => {
   });
 });
 
+describe("ComplaintCaseService complaint-list tabs", () => {
+  const currentUser = {
+    id: 11,
+    role: UserRole.USER,
+    department: Department.IT,
+  } as unknown as User;
+
+  const createHarness = () => {
+    const queryBuilders: any[] = [];
+    const complaintRepo = {
+      createQueryBuilder: jest.fn(() => {
+        const queryBuilder = {
+          where: jest.fn().mockReturnThis(),
+          andWhere: jest.fn().mockReturnThis(),
+          orderBy: jest.fn().mockReturnThis(),
+          getCount: jest.fn().mockResolvedValue(0),
+          skip: jest.fn().mockReturnThis(),
+          take: jest.fn().mockReturnThis(),
+          getMany: jest.fn().mockResolvedValue([]),
+        };
+        queryBuilders.push(queryBuilder);
+        return queryBuilder;
+      }),
+    };
+    const userRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        id: currentUser.id,
+        first_name: " Jane ",
+        last_name: " Smith ",
+        email: "jane.smith@example.com",
+      }),
+    };
+    const service = Object.create(
+      ComplaintCaseService.prototype,
+    ) as ComplaintCaseService;
+    (service as any).complaintRepo = complaintRepo;
+    (service as any).userRepo = userRepo;
+    jest.spyOn(service as any, "getCasePermissions").mockResolvedValue({
+      canInvestigate: true,
+      dataScope: "org",
+    });
+    jest.spyOn(service as any, "getCaseVisibilityContext").mockResolvedValue({
+      scope: "org",
+      userIds: [currentUser.id],
+    });
+    return { service, queryBuilders, userRepo };
+  };
+
+  it("filters the Created by me tab to complaints created by the current user", async () => {
+    const { service, queryBuilders, userRepo } = createHarness();
+
+    await service.findAll(
+      { filters: { complaint_list_view: "created_by_me" } },
+      currentUser,
+    );
+
+    expect(queryBuilders[0].andWhere).toHaveBeenCalledWith(
+      "c.created_by_id = :complaintListCreatorId",
+      { complaintListCreatorId: currentUser.id },
+    );
+    expect(queryBuilders[1].andWhere).toHaveBeenCalledWith(
+      "c.created_by_id = :complaintListCreatorId",
+      { complaintListCreatorId: currentUser.id },
+    );
+    expect(userRepo.findOne).not.toHaveBeenCalled();
+  });
+
+  it("filters Assigned to me by investigator assignment, including KPI counts", async () => {
+    const { service, queryBuilders, userRepo } = createHarness();
+
+    await service.findAll(
+      { filters: { complaint_list_view: "assigned_to_me" } },
+      currentUser,
+    );
+
+    for (const queryBuilder of [queryBuilders[0], queryBuilders[1]]) {
+      expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+        ":complaintListInvestigatorId = ANY(c.investigator_ids)",
+        { complaintListInvestigatorId: currentUser.id },
+      );
+    }
+    expect(userRepo.findOne).not.toHaveBeenCalled();
+  });
+
+  it("matches the current user's full name and excludes confidential complaints", async () => {
+    const { service, queryBuilders, userRepo } = createHarness();
+
+    await service.findAll(
+      { filters: { complaint_list_view: "against_me" } },
+      currentUser,
+    );
+
+    expect(userRepo.findOne).toHaveBeenCalledWith({
+      where: { id: currentUser.id },
+      select: ["id", "first_name", "last_name"],
+    });
+    expect(queryBuilders[0].andWhere).toHaveBeenCalledWith(
+      expect.stringContaining(":complaintListAccusedPersonName"),
+      { complaintListAccusedPersonName: "jane smith" },
+    );
+    expect(queryBuilders[0].andWhere).toHaveBeenCalledWith(
+      "COALESCE(c.hide_complainer_identity, false) = false",
+    );
+    expect(queryBuilders[1].andWhere).toHaveBeenCalledWith(
+      expect.stringContaining(":complaintListAccusedPersonName"),
+      { complaintListAccusedPersonName: "jane smith" },
+    );
+    expect(queryBuilders[1].andWhere).toHaveBeenCalledWith(
+      "COALESCE(c.hide_complainer_identity, false) = false",
+    );
+  });
+
+  it("includes complaints against the user within self-scoped visibility", async () => {
+    const { service, queryBuilders } = createHarness();
+    jest.spyOn(service as any, "getCasePermissions").mockResolvedValue({
+      canInvestigate: false,
+      dataScope: "self",
+    });
+    jest.spyOn(service as any, "getCaseVisibilityContext").mockResolvedValue({
+      scope: "self",
+      userIds: [currentUser.id],
+    });
+
+    await service.findAll(
+      { filters: { complaint_list_view: "against_me" } },
+      currentUser,
+    );
+
+    const scopeFilter = queryBuilders[0].andWhere.mock.calls
+      .map(([condition]) => condition)
+      .find((condition) => condition instanceof Brackets) as Brackets;
+    const scopeQueryBuilder = {
+      where: jest.fn().mockReturnThis(),
+      orWhere: jest.fn().mockReturnThis(),
+    };
+    (scopeFilter as any).whereFactory(scopeQueryBuilder);
+
+    expect(scopeQueryBuilder.orWhere).toHaveBeenCalledWith(
+      expect.stringContaining(":caseVisibilityAccusedPersonName"),
+      { caseVisibilityAccusedPersonName: "jane smith" },
+    );
+  });
+
+  it("allows a named person to view non-confidential complaints against them", async () => {
+    const { service, userRepo } = createHarness();
+    jest.spyOn(service as any, "getCasePermissions").mockResolvedValue({
+      canInvestigate: false,
+      dataScope: "self",
+    });
+    jest.spyOn(service as any, "getCaseVisibilityContext").mockResolvedValue({
+      scope: "self",
+      userIds: [currentUser.id],
+    });
+
+    await expect(
+      (service as any).assertCanView(currentUser, {
+        created_by_id: 22,
+        reported_by_id: 22,
+        accused_person_name: "Jane Smith",
+        hide_complainer_identity: false,
+      } as Complaint),
+    ).resolves.toBeUndefined();
+    expect(userRepo.findOne).toHaveBeenCalled();
+  });
+
+  it("does not allow a named person to view complaints with confidential identity", async () => {
+    const { service, userRepo } = createHarness();
+    jest.spyOn(service as any, "getCasePermissions").mockResolvedValue({
+      canInvestigate: false,
+      dataScope: "self",
+    });
+
+    await expect(
+      (service as any).assertCanView(currentUser, {
+        created_by_id: 22,
+        reported_by_id: 22,
+        accused_person_name: "Jane Smith",
+        hide_complainer_identity: true,
+      } as Complaint),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(userRepo.findOne).not.toHaveBeenCalled();
+  });
+});
+
+describe("ComplaintCaseService department visibility", () => {
+  it("compares nominated department enums through text values", () => {
+    const service = new ComplaintCaseService(
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+    const user = {
+      id: 44,
+      role: UserRole.DEPT_HEAD,
+      department: Department.IT,
+    } as User;
+    const scopeBuilder = {
+      where: jest.fn().mockReturnThis(),
+      orWhere: jest.fn().mockReturnThis(),
+    };
+    const queryBuilder = {
+      andWhere: jest.fn((condition) => {
+        condition.whereFactory(scopeBuilder);
+        return queryBuilder;
+      }),
+    };
+
+    (service as any).applyCaseVisibilityFilter(
+      queryBuilder,
+      "c",
+      user,
+      { canInvestigate: true, dataScope: "department" },
+      { scope: "department", userIds: [user.id] },
+    );
+
+    expect(scopeBuilder.orWhere).toHaveBeenCalledWith(
+      "c.department::text = :caseVisibilityDepartmentText",
+      { caseVisibilityDepartmentText: String(Department.IT) },
+    );
+    const nominatedDepartmentFilter = scopeBuilder.orWhere.mock.calls.find(
+      ([condition]) => condition.includes("unnest(c.nominated_departments)"),
+    );
+    expect(nominatedDepartmentFilter[0]).toContain(
+      "case_nominated_department.department::text = :caseVisibilityDepartmentText",
+    );
+    expect(nominatedDepartmentFilter[1]).toEqual({
+      caseVisibilityDepartmentText: String(Department.IT),
+    });
+  });
+});
+
 describe("ComplaintCaseService.findOne privacy", () => {
   const viewer = {
     id: 44,
     role: UserRole.USER,
     department: Department.IT,
   } as unknown as User;
+
+  it("denies direct-ID access to a complaint outside the viewer's scope", async () => {
+    const complaintRecord = {
+      id: 48,
+      type: ComplaintKind.COMPLAINT,
+      complaint_workflow_status: ComplaintWorkflowStatus.SUBMITTED,
+      created_by_id: 11,
+      reported_by_id: 11,
+      nominated_user_ids: [],
+      investigator_ids: [],
+      hide_complainer_identity: false,
+    } as unknown as Complaint;
+    const service = new ComplaintCaseService(
+      { findOne: jest.fn().mockResolvedValue(complaintRecord) } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      { findOne: jest.fn().mockResolvedValue(null) } as any,
+      {
+        getUserPermissions: jest.fn().mockResolvedValue({
+          tickets: { complaints_case: { view: true } },
+        }),
+      } as any,
+      {} as any,
+      {
+        getAllReportIds: jest.fn().mockResolvedValue([]),
+        getDepartmentUserIds: jest.fn().mockResolvedValue([]),
+      } as any,
+      { findIssueSummaryIfAccessible: jest.fn().mockResolvedValue(null) } as any,
+    );
+
+    await expect(service.findOne(complaintRecord.id, viewer)).rejects.toThrow(
+      "You do not have permission to view this complaint",
+    );
+  });
 
   it("hides internal-note activity and investigation details from a complaint viewer", async () => {
     const complaintRecord = {
@@ -236,6 +582,7 @@ describe("ComplaintCaseService.findOne privacy", () => {
       created_by_id: 11,
       reported_by_id: 11,
       hide_complainer_identity: false,
+      investigator_ids: [viewer.id],
       related_issue_id: null,
       comments: [
         { id: 1, is_internal: false, author: { id: 11 } },
@@ -280,6 +627,11 @@ describe("ComplaintCaseService.findOne privacy", () => {
         }),
       } as any,
       {} as any,
+      {
+        getAllReportIds: jest.fn().mockResolvedValue([]),
+        getDepartmentUserIds: jest.fn().mockResolvedValue([viewer.id]),
+      } as any,
+      { findIssueSummaryIfAccessible: jest.fn().mockResolvedValue(null) } as any,
     );
 
     const result = (await service.findOne(complaintRecord.id, viewer)) as Complaint & {
@@ -331,6 +683,11 @@ describe("ComplaintCaseService.findOne privacy", () => {
         }),
       } as any,
       {} as any,
+      {
+        getAllReportIds: jest.fn().mockResolvedValue([]),
+        getDepartmentUserIds: jest.fn().mockResolvedValue([viewer.id]),
+      } as any,
+      { findIssueSummaryIfAccessible: jest.fn().mockResolvedValue(null) } as any,
     );
 
     const result = await service.findOne(complaintRecord.id, viewer);
@@ -366,12 +723,18 @@ describe("ComplaintCaseService.findOne privacy", () => {
       { findOne: jest.fn().mockResolvedValue(null) } as unknown as Repository<User>,
       {} as any,
       {} as any,
+      {
+        getAllReportIds: jest.fn().mockResolvedValue([]),
+        getDepartmentUserIds: jest.fn().mockResolvedValue([viewer.id]),
+      } as any,
+      { findIssueSummaryIfAccessible: jest.fn().mockResolvedValue(null) } as any,
     );
     jest.spyOn(service as any, "getCasePermissions").mockResolvedValue({
       canView: true,
       canManageNominees: true,
       canViewNominees: false,
       canInvestigate: false,
+      dataScope: "org",
     });
 
     const result = await service.findOne(complaintRecord.id, viewer);

@@ -90,6 +90,7 @@ export enum ComplaintWorkflowStatus {
   RESOLVED = "resolved",
   CLOSED = "closed",
   CLOSED_REJECTED = "closed_rejected",
+  CANCELLED = "cancelled",
 }
 
 @Entity("complaints")
@@ -268,7 +269,7 @@ export class Complaint {
   @Column({ type: "varchar", length: 36, nullable: true, unique: true })
   ticket_tracking_code: string | null;
 
-  @Column({ type: "varchar", length: 32, nullable: true, unique: true })
+  @Column({ type: "varchar", length: 36, nullable: true, unique: true })
   complaint_code: string;
 
   @Column({

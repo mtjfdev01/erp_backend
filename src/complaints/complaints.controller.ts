@@ -85,22 +85,26 @@ export class ComplaintsController {
   @Get("lookup")
   @RequiredPermissions([...COMPLAINT_LIST_VIEW_GUARD])
   async lookup(
+    @CurrentUser() user: User,
+    @Res() res: Response,
     @Query("search") search?: string,
     @Query("limit") limit?: string,
     @Query("activeOnly") activeOnly?: string,
-    @Res() res?: Response,
   ) {
     try {
-      const data = await this.complaintsService.listForLookup({
-        search,
-        limit: limit ? parseInt(limit, 10) : undefined,
-        activeOnly:
-          activeOnly === "true" || activeOnly === "1"
-            ? true
-            : activeOnly === "false" || activeOnly === "0"
-              ? false
-              : undefined,
-      });
+      const data = await this.complaintsService.listForLookup(
+        {
+          search,
+          limit: limit ? parseInt(limit, 10) : undefined,
+          activeOnly:
+            activeOnly === "true" || activeOnly === "1"
+              ? true
+              : activeOnly === "false" || activeOnly === "0"
+                ? false
+                : undefined,
+        },
+        user,
+      );
       return res.status(HttpStatus.OK).json({
         success: true,
         message: "Lookup retrieved successfully",
@@ -342,6 +346,7 @@ export class ComplaintsController {
     if (!file) {
       throw new BadRequestException("File is required");
     }
+    await this.complaintsService.findOne(+id, user);
     const uploaded = await this.s3Storage.uploadComplaintAttachment(file);
     const attachmentName = String(description || name || "").trim() || undefined;
     const result = await this.complaintsService.addAttachment(
