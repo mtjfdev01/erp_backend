@@ -186,6 +186,7 @@ export class TimesheetsService {
     }
     const initiative = await this.initiativesService.assertInitiative(
       initiativeId,
+      log.user_id,
     );
     if (requireScope && initiative.type !== INITIATIVE_TYPE_ONGOING && initiative.status === "Done") {
       throw new BadRequestException("That initiative is done and cannot take new time");

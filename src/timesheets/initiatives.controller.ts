@@ -30,9 +30,9 @@ export class InitiativesController {
 
   @Get()
   @RequiredPermissions([...TIMESHEETS_LIST_GUARD])
-  async list(@Res() res: Response) {
+  async list(@Request() req: any, @Res() res: Response) {
     try {
-      const data = await this.initiativesService.list();
+      const data = await this.initiativesService.list(req.user?.id);
       return res.status(HttpStatus.OK).json({
         success: true,
         message: "Initiatives retrieved successfully",
@@ -49,9 +49,9 @@ export class InitiativesController {
 
   @Get("options")
   @RequiredPermissions([...TIMESHEETS_LIST_GUARD])
-  async options(@Res() res: Response) {
+  async options(@Request() req: any, @Res() res: Response) {
     try {
-      const data = await this.initiativesService.options();
+      const data = await this.initiativesService.options(req.user?.id);
       return res.status(HttpStatus.OK).json({
         success: true,
         message: "Initiative options retrieved successfully",
@@ -92,9 +92,16 @@ export class InitiativesController {
 
   @Get(":id/tasks")
   @RequiredPermissions([...TIMESHEETS_LIST_GUARD])
-  async tasks(@Param("id") id: string, @Res() res: Response) {
+  async tasks(
+    @Param("id") id: string,
+    @Request() req: any,
+    @Res() res: Response,
+  ) {
     try {
-      const data = await this.initiativesService.tasksForInitiative(+id);
+      const data = await this.initiativesService.tasksForInitiative(
+        +id,
+        req.user?.id,
+      );
       return res.status(HttpStatus.OK).json({
         success: true,
         data,
@@ -111,9 +118,16 @@ export class InitiativesController {
 
   @Get(":id/open-queries")
   @RequiredPermissions([...TIMESHEETS_LIST_GUARD])
-  async openQueries(@Param("id") id: string, @Res() res: Response) {
+  async openQueries(
+    @Param("id") id: string,
+    @Request() req: any,
+    @Res() res: Response,
+  ) {
     try {
-      const data = await this.initiativesService.openQueriesForInitiative(+id);
+      const data = await this.initiativesService.openQueriesForInitiative(
+        +id,
+        req.user?.id,
+      );
       return res.status(HttpStatus.OK).json({
         success: true,
         data,
@@ -130,9 +144,13 @@ export class InitiativesController {
 
   @Get(":id")
   @RequiredPermissions([...TIMESHEETS_VIEW_GUARD])
-  async findOne(@Param("id") id: string, @Res() res: Response) {
+  async findOne(
+    @Param("id") id: string,
+    @Request() req: any,
+    @Res() res: Response,
+  ) {
     try {
-      const data = await this.initiativesService.findOne(+id);
+      const data = await this.initiativesService.findOne(+id, req.user?.id);
       return res.status(HttpStatus.OK).json({
         success: true,
         data,
