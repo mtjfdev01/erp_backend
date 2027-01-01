@@ -2251,7 +2251,7 @@ export class ComplaintsService implements OnModuleInit {
 
         if (!isCreator && !isReporter && !isAdmin) {
           throw new ForbiddenException(
-            "Only the creator, assigner, or an Admin can close this task.",
+            "Only the creator, assigner, or an Admin can close this Complaint.",
           );
         }
       }
@@ -2295,7 +2295,7 @@ export class ComplaintsService implements OnModuleInit {
           oldStatus === ComplaintStatus.CLOSED ||
           oldStatus === ComplaintStatus.CANCELLED
         ) {
-          throw new ConflictException("Cannot edit Closed/Cancelled tasks");
+          throw new ConflictException("Cannot edit Closed/Cancelled Complaints");
         }
       }
 

@@ -45,7 +45,7 @@ import { ExternalModule } from "./external/external.module";
 import { ChatModule } from "./chat/chat.module";
 import { ApiKeysModule } from "./api-keys/api-keys.module";
 import { PreventHardDeleteBootstrap } from "./database/prevent-hard-delete.bootstrap";
-import { TasksChatColumnsBootstrap } from "./database/tasks-chat-columns.bootstrap";
+import { TasksSchemaBootstrap } from "./database/tasks-schema.bootstrap";
 
 @Module({
   imports: [
@@ -65,7 +65,7 @@ import { TasksChatColumnsBootstrap } from "./database/tasks-chat-columns.bootstr
       ? { rejectUnauthorized: false }
       : false,     
       autoLoadEntities: true,
-      synchronize: true,
+      synchronize: false,
       extra: {
         max: 5,
         connectionTimeoutMillis: 60000,
@@ -118,7 +118,7 @@ import { TasksChatColumnsBootstrap } from "./database/tasks-chat-columns.bootstr
   providers: [
     AppService,
     PreventHardDeleteBootstrap,
-    TasksChatColumnsBootstrap,
+    TasksSchemaBootstrap,
   ],
 })
 export class AppModule {}
