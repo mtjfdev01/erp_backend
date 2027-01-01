@@ -102,6 +102,42 @@ export class TeamPerformanceService {
     };
   }
 
+  private shiftYmd(ymd: string, days: number): string {
+    const [year, month, day] = ymd.split("-").map(Number);
+    const date = new Date(Date.UTC(year, month - 1, day + days));
+    return `${date.getUTCFullYear()}-${this.pad(date.getUTCMonth() + 1)}-${this.pad(date.getUTCDate())}`;
+  }
+
+  private inclusiveDays(start: string, end: string): number {
+    const startMs = Date.parse(`${start}T00:00:00Z`);
+    const endMs = Date.parse(`${end}T00:00:00Z`);
+    return Math.max(1, Math.round((endMs - startMs) / 86400000) + 1);
+  }
+
+  private resolvePreviousWindow(
+    month: MonthWindow,
+    current: { start: string; end: string; custom: boolean },
+  ): { start: string; end: string; label: string } {
+    if (!current.custom) {
+      return {
+        start: month.prevStart,
+        end: month.prevEnd,
+        label: month.prevLabel,
+      };
+    }
+    const days = this.inclusiveDays(current.start, current.end);
+    const end = this.shiftYmd(current.start, -1);
+    const start = this.shiftYmd(end, -(days - 1));
+    return {
+      start,
+      end,
+      label:
+        start === end
+          ? this.formatDayLabel(start)
+          : `${this.formatDayLabel(start)} – ${this.formatDayLabel(end)}`,
+    };
+  }
+
   private monthWindow(periodYm?: string): MonthWindow {
     const raw = periodYm && /^\d{4}-\d{2}$/.test(periodYm) ? periodYm : this.currentPeriodYm();
     const [year, month] = raw.split("-").map(Number);
@@ -203,6 +239,7 @@ export class TeamPerformanceService {
   async getTeamPerformance(query: TeamPerformanceQuery = {}) {
     const window = this.monthWindow(query.period);
     const staffWindow = this.resolveStaffWindow(window, query);
+    const previousWindow = this.resolvePreviousWindow(window, staffWindow);
     const regionFilter = Number(query.region_id);
     const regionId =
       Number.isInteger(regionFilter) && regionFilter > 0 ? regionFilter : null;
@@ -401,7 +438,7 @@ export class TeamPerformanceService {
           AND d.date BETWEEN $1::date AND $2::date
         GROUP BY 1
         `,
-        [window.start, window.end],
+        [staffWindow.start, staffWindow.end],
       ),
       this.q(
         `
@@ -414,7 +451,7 @@ export class TeamPerformanceService {
           AND d.date BETWEEN $1::date AND $2::date
         GROUP BY 1
         `,
-        [window.prevStart, window.prevEnd],
+        [previousWindow.start, previousWindow.end],
       ),
       this.q(
         `
@@ -425,7 +462,7 @@ export class TeamPerformanceService {
           AND b.collection_date BETWEEN $1::date AND $2::date
         GROUP BY box.city_id
         `,
-        [window.start, window.end],
+        [staffWindow.start, staffWindow.end],
       ),
       this.q(
         `
@@ -436,7 +473,7 @@ export class TeamPerformanceService {
           AND b.collection_date BETWEEN $1::date AND $2::date
         GROUP BY box.city_id
         `,
-        [window.prevStart, window.prevEnd],
+        [previousWindow.start, previousWindow.end],
       ),
       this.q(
         `
@@ -702,7 +739,9 @@ export class TeamPerformanceService {
         label: window.label,
         start: window.start,
         end: window.end,
-        previous_label: window.prevLabel,
+        previous_label: previousWindow.label,
+        previous_start: previousWindow.start,
+        previous_end: previousWindow.end,
         staff_start: staffWindow.start,
         staff_end: staffWindow.end,
         staff_label: staffWindow.label,
