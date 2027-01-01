@@ -134,6 +134,32 @@ export class DashboardFundraisingOverviewQueryDto {
   recurring_only?: boolean;
 }
 
+export class DashboardTeamPerformanceQueryDto {
+  /** Calendar month as YYYY-MM. Defaults to the current business month. */
+  @IsOptional()
+  @IsString()
+  period?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  region_id?: number;
+
+  /** Specific staff day as YYYY-MM-DD. Takes priority over start_date/end_date. */
+  @IsOptional()
+  @IsString()
+  date?: string;
+
+  @IsOptional()
+  @IsString()
+  start_date?: string;
+
+  @IsOptional()
+  @IsString()
+  end_date?: string;
+}
+
 export class DashboardFundraisingCardDetailsQueryDto extends DashboardFundraisingOverviewQueryDto {
   @IsString()
   card: string;

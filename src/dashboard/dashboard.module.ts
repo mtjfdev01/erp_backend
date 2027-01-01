@@ -14,6 +14,7 @@ import { City } from "../dms/geographic/cities/entities/city.entity";
 import { User } from "../users/user.entity";
 import { PermissionsModule } from "../permissions/permissions.module";
 import { DashboardAggregateService } from "./dashboard-aggregate.service";
+import { TeamPerformanceService } from "./team-performance.service";
 import { DashboardController } from "./dashboard.controller";
 
 @Module({
@@ -38,7 +39,7 @@ import { DashboardController } from "./dashboard.controller";
     PermissionsModule,
   ],
   controllers: [DashboardController],
-  providers: [DashboardAggregateService],
+  providers: [DashboardAggregateService, TeamPerformanceService],
   exports: [DashboardAggregateService],
 })
 export class DashboardModule {}

@@ -9,12 +9,14 @@ import {
 } from "@nestjs/common";
 import { Response } from "express";
 import { DashboardAggregateService } from "./dashboard-aggregate.service";
+import { TeamPerformanceService } from "./team-performance.service";
 import { ConditionalJwtGuard } from "../auth/guards/conditional-jwt.guard";
 import { PermissionsGuard } from "../permissions/guards/permissions.guard";
 import { RequiredPermissions } from "../permissions";
 import {
   DashboardFundraisingCardDetailsQueryDto,
   DashboardFundraisingOverviewQueryDto,
+  DashboardTeamPerformanceQueryDto,
 } from "./dto/dashboard-query.dto";
 
 @Controller("dashboard")
@@ -22,7 +24,10 @@ import {
 export class DashboardController {
   private readonly logger = new Logger(DashboardController.name);
 
-  constructor(private readonly aggregateService: DashboardAggregateService) {}
+  constructor(
+    private readonly aggregateService: DashboardAggregateService,
+    private readonly teamPerformanceService: TeamPerformanceService,
+  ) {}
 
   /**
    * GET /dashboard/fundraising-overview?months=24 | ?year=2024
@@ -96,6 +101,47 @@ export class DashboardController {
     } catch (error: any) {
       this.logger.error(
         `fundraising-overview/filters failed: ${error?.message || error}`,
+        error?.stack,
+      );
+      return res.status(HttpStatus.BAD_REQUEST).json({
+        success: false,
+        message: error.message,
+        data: null,
+      });
+    }
+  }
+
+  /**
+   * GET /dashboard/fundraising-team-performance?period=YYYY-MM&region_id=
+   * Staff and region performance for the Fund Raising Dashboard Team Performance tab.
+   */
+  @Get("fundraising-team-performance")
+  @RequiredPermissions([
+    "dms.dashboard.view",
+    "fund_raising.dashboard.view",
+    "super_admin",
+    "fund_raising_manager",
+  ])
+  async getFundraisingTeamPerformance(
+    @Query() query: DashboardTeamPerformanceQueryDto,
+    @Res() res: Response,
+  ) {
+    try {
+      const data = await this.teamPerformanceService.getTeamPerformance({
+        period: query.period,
+        region_id: query.region_id,
+        date: query.date,
+        start_date: query.start_date,
+        end_date: query.end_date,
+      });
+      return res.status(HttpStatus.OK).json({
+        success: true,
+        message: "Fundraising team performance retrieved",
+        data,
+      });
+    } catch (error: any) {
+      this.logger.error(
+        `fundraising-team-performance failed query=${JSON.stringify(query)}: ${error?.message || error}`,
         error?.stack,
       );
       return res.status(HttpStatus.BAD_REQUEST).json({
