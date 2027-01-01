@@ -1,10 +1,11 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository } from "typeorm";
+import { Repository, SelectQueryBuilder } from "typeorm";
 import { Initiative } from "./entities/initiative.entity";
 import { WorkLog } from "./entities/work-log.entity";
 import { UpsertInitiativeDto } from "./dto/upsert-initiative.dto";
@@ -12,6 +13,7 @@ import { Task, TaskStatus } from "../tasks/entities/task.entity";
 import { OperationalQuery } from "../dms/operational_queries/entities/operational-query.entity";
 import { OperationalQueryStatus } from "../dms/operational_queries/operational-query.constants";
 import { User } from "../users/user.entity";
+import { DataScopeService } from "../permissions/data-scope/data-scope.service";
 import {
   INITIATIVE_ENTITIES,
   INITIATIVE_TYPE_NEW,
@@ -74,7 +76,101 @@ export class InitiativesService {
     private readonly queryRepo: Repository<OperationalQuery>,
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
+    private readonly dataScopeService: DataScopeService,
   ) {}
+
+  /**
+   * Super admin sees every initiative. Everyone else sees rows they created,
+   * rows they own, or rows created/owned by their reporting team.
+   * `null` means no user-id restriction.
+   */
+  private async resolveVisibleUserIds(
+    userId: number,
+  ): Promise<number[] | null> {
+    const numericUserId = Number(userId);
+    if (!numericUserId || numericUserId < 1) return [];
+
+    const user = await this.userRepo.findOne({
+      where: { id: numericUserId, is_archived: false },
+      select: ["id", "role", "department"],
+    });
+    if (!user) return [];
+
+    const scope = await this.dataScopeService.resolveScope(
+      user.id,
+      user.role,
+      user.department,
+      "tasking",
+      "timesheets",
+    );
+    if (scope.bypass || scope.type === "org") {
+      return null;
+    }
+
+    const reportIds = await this.dataScopeService.getAllReportIds(user.id);
+    return Array.from(
+      new Set(
+        [user.id, ...reportIds]
+          .map((id) => Number(id))
+          .filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    );
+  }
+
+  private applyInitiativeVisibility(
+    qb: SelectQueryBuilder<Initiative>,
+    allowedUserIds: number[] | null,
+  ): void {
+    if (allowedUserIds == null) return;
+    if (!allowedUserIds.length) {
+      qb.andWhere("1 = 0");
+      return;
+    }
+    qb.andWhere(
+      `(creator.id IN (:...initiativeScopeUserIds) OR init.owner_id IN (:...initiativeScopeUserIds))`,
+      { initiativeScopeUserIds: allowedUserIds },
+    );
+  }
+
+  private createdById(row: Initiative): number | null {
+    const raw =
+      typeof row.created_by === "object"
+        ? (row.created_by as any)?.id
+        : row.created_by;
+    const id = Number(raw);
+    return Number.isInteger(id) && id > 0 ? id : null;
+  }
+
+  private async assertCanAccessInitiative(
+    row: Initiative,
+    userId: number,
+  ): Promise<void> {
+    const allowedUserIds = await this.resolveVisibleUserIds(userId);
+    if (allowedUserIds == null) return;
+    const allowed = new Set(allowedUserIds);
+    const creatorId = this.createdById(row);
+    const ownerId = Number(row.owner_id);
+    if (
+      (creatorId && allowed.has(creatorId)) ||
+      (Number.isInteger(ownerId) && ownerId > 0 && allowed.has(ownerId))
+    ) {
+      return;
+    }
+    throw new ForbiddenException("You do not have access to this initiative");
+  }
+
+  private async findVisibleInitiative(
+    id: number,
+    userId: number,
+  ): Promise<Initiative> {
+    const row = await this.initiativeRepo.findOne({
+      where: { id, is_archived: false },
+      relations: ["created_by"],
+    });
+    if (!row) throw new NotFoundException(`Initiative ${id} not found`);
+    await this.assertCanAccessInitiative(row, userId);
+    return row;
+  }
 
   private userDisplayName(user: User): string {
     return (
@@ -204,11 +300,16 @@ export class InitiativesService {
     };
   }
 
-  async options() {
-    const rows = await this.initiativeRepo.find({
-      where: { is_archived: false },
-      order: { title: "ASC", id: "ASC" },
-    });
+  async options(userId: number) {
+    const allowedUserIds = await this.resolveVisibleUserIds(userId);
+    const qb = this.initiativeRepo
+      .createQueryBuilder("init")
+      .leftJoin("init.created_by", "creator")
+      .where("init.is_archived = false")
+      .orderBy("init.title", "ASC")
+      .addOrderBy("init.id", "ASC");
+    this.applyInitiativeVisibility(qb, allowedUserIds);
+    const rows = await qb.getMany();
     return rows.map((row) => ({
       id: row.id,
       title: row.title,
@@ -218,12 +319,16 @@ export class InitiativesService {
     }));
   }
 
-  async list() {
+  async list(userId: number) {
     const month = currentMonthBounds();
-    const rows = await this.initiativeRepo.find({
-      where: { is_archived: false },
-      order: { id: "ASC" },
-    });
+    const allowedUserIds = await this.resolveVisibleUserIds(userId);
+    const qb = this.initiativeRepo
+      .createQueryBuilder("init")
+      .leftJoinAndSelect("init.created_by", "creator")
+      .where("init.is_archived = false")
+      .orderBy("init.id", "ASC");
+    this.applyInitiativeVisibility(qb, allowedUserIds);
+    const rows = await qb.getMany();
     const ids = rows.map((row) => row.id);
 
     const hoursById = new Map<number, number>();
@@ -325,11 +430,8 @@ export class InitiativesService {
     };
   }
 
-  async findOne(id: number) {
-    const row = await this.initiativeRepo.findOne({
-      where: { id, is_archived: false },
-    });
-    if (!row) throw new NotFoundException(`Initiative ${id} not found`);
+  async findOne(id: number, userId: number) {
+    const row = await this.findVisibleInitiative(id, userId);
     return this.serialize(row);
   }
 
@@ -345,10 +447,7 @@ export class InitiativesService {
   }
 
   async update(id: number, dto: UpsertInitiativeDto, userId: number) {
-    const row = await this.initiativeRepo.findOne({
-      where: { id, is_archived: false },
-    });
-    if (!row) throw new NotFoundException(`Initiative ${id} not found`);
+    const row = await this.findVisibleInitiative(id, userId);
     const ownerInfo = await this.resolveOwner(dto);
     const data = this.normalize(dto, ownerInfo);
     const typeChanged = row.type !== data.type;
@@ -367,8 +466,8 @@ export class InitiativesService {
     return this.serialize(saved);
   }
 
-  async tasksForInitiative(id: number) {
-    await this.findOne(id);
+  async tasksForInitiative(id: number, userId: number) {
+    await this.findOne(id, userId);
     const rows = await this.taskRepo
       .createQueryBuilder("task")
       .select(["task.id", "task.title", "task.status"])
@@ -390,8 +489,8 @@ export class InitiativesService {
     }));
   }
 
-  async openQueriesForInitiative(id: number) {
-    await this.findOne(id);
+  async openQueriesForInitiative(id: number, userId: number) {
+    await this.findOne(id, userId);
     const rows = await this.queryRepo
       .createQueryBuilder("q")
       .select(["q.id", "q.title", "q.status", "q.waiting_on_vendor"])
@@ -409,11 +508,22 @@ export class InitiativesService {
     }));
   }
 
-  async assertInitiative(id: number): Promise<Initiative> {
+  async assertInitiative(id: number, userId?: number): Promise<Initiative> {
     const row = await this.initiativeRepo.findOne({
       where: { id, is_archived: false },
+      relations: ["created_by"],
     });
     if (!row) throw new BadRequestException("Initiative or system not found");
+    if (userId) {
+      try {
+        await this.assertCanAccessInitiative(row, userId);
+      } catch (error) {
+        if (error instanceof ForbiddenException) {
+          throw new BadRequestException("Initiative or system not found");
+        }
+        throw error;
+      }
+    }
     return row;
   }
 }
