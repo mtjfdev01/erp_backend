@@ -4,7 +4,6 @@ import {
   ConflictException,
   ForbiddenException,
   BadRequestException,
-  InternalServerErrorException,
   Logger,
   OnModuleInit,
 } from "@nestjs/common";
@@ -65,7 +64,16 @@ import {
   buildHelpRequestDescription,
   validateHelpRequestDetails,
 } from "./utils/help-request.util";
-import { generateTicketTrackingCode } from "./utils/ticket-tracking-code.util";
+import { generateComplaintReferenceCode } from "./utils/complaint-reference-code.util";
+
+type ComplaintAccessScope = "org" | "department" | "team" | "self";
+
+interface IssueVisibilityContext {
+  scope: ComplaintAccessScope;
+  userIds: number[];
+  department?: string;
+  departmentUserIds: number[];
+}
 
 @Injectable()
 export class ComplaintsService implements OnModuleInit {
@@ -101,25 +109,39 @@ export class ComplaintsService implements OnModuleInit {
     while (true) {
       const ticketsNeedingCode = await this.complaintRepo
         .createQueryBuilder("ticket")
-        .select(["ticket.id", "ticket.ticket_tracking_code"])
+        .select([
+          "ticket.id",
+          "ticket.ticket_tracking_code",
+          "ticket.department",
+          "ticket.created_at",
+        ])
         .where("ticket.complaint_code IS NULL")
+        .andWhere("ticket.type = :issueType", {
+          issueType: ComplaintKind.ISSUE,
+        })
         .andWhere(
-          "(ticket.ticket_tracking_code IS NULL OR length(ticket.ticket_tracking_code) > 14)",
+          `(ticket.ticket_tracking_code IS NULL OR (
+            ticket.ticket_tracking_code !~ :issueCodePattern
+            AND ticket.ticket_tracking_code !~ :legacyTicketCodePattern
+          ))`,
+          {
+            issueCodePattern: "^ISS-[A-Z]{2,4}-[0-9]{4}-[0-9]{4,}$",
+            legacyTicketCodePattern:
+              "^TKT-([ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{10}|[A-F0-9]{32})$",
+          },
         )
         .take(250)
         .getMany();
       if (ticketsNeedingCode.length === 0) break;
 
-      const generatedCodes = new Set<string>();
       const replacements = await Promise.all(
-        ticketsNeedingCode.map(async (ticket) => {
-          let code = await this.createUniqueTicketTrackingCode();
-          while (generatedCodes.has(code)) {
-            code = await this.createUniqueTicketTrackingCode();
-          }
-          generatedCodes.add(code);
-          return { ticket, code };
-        }),
+        ticketsNeedingCode.map(async (ticket) => ({
+          ticket,
+          code: await this.generateIssueTrackingCode(
+            ticket.department,
+            ticket.created_at,
+          ),
+        })),
       );
 
       await Promise.all(
@@ -136,25 +158,25 @@ export class ComplaintsService implements OnModuleInit {
     }
   }
 
-  private async createUniqueTicketTrackingCode(): Promise<string> {
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const code = generateTicketTrackingCode();
-      const existing = await this.complaintRepo.findOne({
-        where: { ticket_tracking_code: code },
-        select: ["id"],
-      });
-      if (!existing) return code;
-    }
-
-    throw new InternalServerErrorException(
-      "Unable to generate a unique ticket tracking code",
+  private generateIssueTrackingCode(
+    department: Department,
+    createdAt: Date,
+  ): Promise<string> {
+    return generateComplaintReferenceCode(
+      this.complaintRepo,
+      "ISS",
+      department,
+      createdAt,
     );
   }
 
   async trackTicketByCode(code: string) {
     const normalized = String(code || "").trim().toUpperCase();
     const ticket = await this.complaintRepo.findOne({
-      where: { ticket_tracking_code: normalized },
+      where: {
+        ticket_tracking_code: normalized,
+        type: ComplaintKind.ISSUE,
+      },
       select: [
         "ticket_tracking_code",
         "title",
@@ -451,7 +473,7 @@ export class ComplaintsService implements OnModuleInit {
     canApprove: boolean;
     canComplete: boolean;
     canEditCompleted: boolean;
-    reportScope: "org" | "department" | "team" | "self";
+    reportScope: ComplaintAccessScope;
   }> {
     const permissions = await this.permissionsService.getUserPermissions(
       Number(user.id),
@@ -469,9 +491,8 @@ export class ComplaintsService implements OnModuleInit {
       permissions?.tickets || permissions?.complaints ||
       {};
     const reports = modulePermissions?.reports || {};
-    const actions =
-      reports && Object.keys(reports).length > 0 ? reports : modulePermissions;
-    let scope: "org" | "department" | "team" | "self" = "self";
+    const actions = { ...modulePermissions, ...reports };
+    let scope: ComplaintAccessScope = "self";
     if (reports.view_all === true) {
       scope = "org";
     } else if (reports.view_dept === true) {
@@ -480,20 +501,46 @@ export class ComplaintsService implements OnModuleInit {
       scope = "team";
     } else if (reports.view_own === true) {
       scope = "self";
+    } else if (
+      permissions?.super_admin === true ||
+      modulePermissions.view_all === true ||
+      modulePermissions.scope === "org"
+    ) {
+      scope = "org";
+    } else if (modulePermissions.scope === "department") {
+      scope = "department";
+    } else if (
+      modulePermissions.scope === "team" ||
+      modulePermissions.scope === "team_all" ||
+      modulePermissions.scope === "team_direct"
+    ) {
+      scope = "team";
+    } else if (modulePermissions.scope === "self") {
+      scope = "self";
     } else {
       // Fallback based on role if no explicit scope is defined in reports
-      if (user.role === UserRole.SUPER_ADMIN || user.role === UserRole.ADMIN) {
+      const role = String(user.role || "").toLowerCase();
+      if (role === UserRole.SUPER_ADMIN || role === UserRole.ADMIN) {
         scope = "org";
       } else if (
-        (user.role === UserRole.MANAGER || user.role === UserRole.DEPT_HEAD) &&
+        [
+          UserRole.MANAGER,
+          UserRole.ASSISTANT_MANAGER,
+          UserRole.DEPT_HEAD,
+          UserRole.SYSTEM_ADMIN,
+        ].includes(role as UserRole) &&
         user.department
       ) {
         scope = "department";
-      } else if (user.role === UserRole.TEAM_LEAD) {
+      } else if (
+        role === UserRole.TEAM_LEAD ||
+        role === UserRole.COORDINATOR
+      ) {
         scope = "team";
       }
     }
-    const canViewBase = actions.view === true;
+    const canViewBase =
+      actions.view === true || actions.list_view === true;
     const canViewReports =
       reports.view_all === true ||
       reports.view_dept === true ||
@@ -624,72 +671,97 @@ export class ComplaintsService implements OnModuleInit {
   private async applyRoleFilters(
     qb: SelectQueryBuilder<Complaint>,
     user?: User,
+    visibility?: IssueVisibilityContext,
   ): Promise<void> {
     if (!user) return;
 
-    qb.andWhere(
-      new Brackets((mainQb) => {
-        this.applyRoleFiltersWithoutBrackets(mainQb, user);
-      }),
-    );
+    const context = visibility || (await this.getIssueVisibilityContext(user));
+    this.applyIssueVisibilityFilter(qb, context);
   }
 
-  private applyRoleFiltersWithoutBrackets(
-    qb: any, // Using any for flexibility since it's a query builder sub-query
-    user?: User,
+  private async getIssueVisibilityContext(
+    user: User,
+    reportScope?: ComplaintAccessScope,
+  ): Promise<IssueVisibilityContext> {
+    const scope =
+      reportScope ||
+      (await this.getComplaintPermissionsForUser(user)).reportScope;
+    const userId = Number(user.id);
+    const userIds =
+      scope === "team"
+        ? Array.from(
+            new Set([
+              userId,
+              ...(await this.dataScopeService.getAllReportIds(userId)),
+            ]),
+          )
+        : [userId];
+    const departmentUserIds =
+      scope === "department" && user.department
+        ? await this.dataScopeService.getDepartmentUserIds(user.department)
+        : [];
+
+    return {
+      scope,
+      userIds,
+      department: user.department ? String(user.department).toLowerCase() : undefined,
+      departmentUserIds,
+    };
+  }
+
+  private applyIssueVisibilityFilter(
+    qb: SelectQueryBuilder<Complaint>,
+    context: IssueVisibilityContext,
+    alias = "complaint",
   ): void {
-    if (!user) return;
+    if (context.scope === "org") return;
 
-    // A. Super Admin & Admin: Always see all tasks
-    const roleStr = String(user.role).toLowerCase();
-    if (roleStr === UserRole.SUPER_ADMIN || roleStr === UserRole.ADMIN) {
-      qb.where("1=1");
-      return;
-    }
+    qb.andWhere(
+      new Brackets((scopeQb) => {
+        const userIdArrayParam = "issueVisibilityUserIdArray";
+        scopeQb
+          .where(`${alias}.created_by_id IN (:...issueVisibilityUserIds)`, {
+            issueVisibilityUserIds: context.userIds,
+          })
+          .orWhere(
+            `${alias}.assigned_user_ids && :${userIdArrayParam}::int[]`,
+            { [userIdArrayParam]: context.userIds },
+          )
+          .orWhere(
+            `${alias}.approval_required_user_ids && :${userIdArrayParam}::int[]`,
+            { [userIdArrayParam]: context.userIds },
+          )
+          .orWhere(
+            `EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(COALESCE(${alias}.assigned_users_meta, '[]'::jsonb)) AS issue_assignee
+              WHERE (issue_assignee->>'user_id')::int = ANY(:${userIdArrayParam}::int[])
+            )`,
+            { [userIdArrayParam]: context.userIds },
+          );
 
-    // B. Required Approver: See tasks they need to approve (even across departments)
-    qb.where(
-      "complaint.approval_required_user_ids @> ARRAY[:userId]::int[]",
-      {
-        userId: user.id,
-      },
+        if (context.scope === "department" && context.department) {
+          scopeQb
+            .orWhere(`${alias}.department = :issueVisibilityDepartment`, {
+              issueVisibilityDepartment: context.department,
+            })
+            .orWhere(
+              `${alias}.assigned_users_meta @> :issueVisibilityDepartmentMeta::jsonb`,
+              {
+                issueVisibilityDepartmentMeta: JSON.stringify([
+                  { department: context.department },
+                ]),
+              },
+            );
+          if (context.departmentUserIds.length) {
+            scopeQb.orWhere(
+              `${alias}.assigned_user_ids && :issueVisibilityDepartmentUserIds::int[]`,
+              { issueVisibilityDepartmentUserIds: context.departmentUserIds },
+            );
+          }
+        }
+      }),
     );
-
-    // C. Direct Involvement: See tasks where user is assigned, creator, or reporter (regardless of department)
-    qb.orWhere("complaint.assigned_user_ids @> ARRAY[:userId]::int[]", {
-      userId: user.id,
-    });
-    qb.orWhere("complaint.created_by_id = :userId", { userId: user.id });
-    qb.orWhere("complaint.reported_by_id = :userId", { userId: user.id });
-
-    // D. Role-based Department Visibility: Leaders see all tasks within their department
-    const leadershipRoles = [
-      UserRole.DEPT_HEAD,
-      UserRole.MANAGER,
-      UserRole.ASSISTANT_MANAGER,
-      UserRole.TEAM_LEAD,
-      UserRole.COORDINATOR,
-      UserRole.SYSTEM_ADMIN,
-    ];
-
-    if (
-      user.department &&
-      roleStr &&
-      leadershipRoles.map((r) => r.toLowerCase()).includes(roleStr)
-    ) {
-      qb.orWhere("complaint.department = :userDept", {
-        userDept: user.department.toLowerCase(),
-      });
-
-      // E. Cross-department visibility for Managers:
-      // If a task is assigned to a user who belongs to the manager's department,
-      // the manager should see it even if the task's primary department is different.
-      qb.orWhere("complaint.assigned_users_meta @> :deptMeta::jsonb", {
-        deptMeta: JSON.stringify([
-          { department: String(user.department).toLowerCase() },
-        ]),
-      });
-    }
   }
 
   /**
@@ -843,6 +915,11 @@ export class ComplaintsService implements OnModuleInit {
   }
 
   async create(dto: CreateComplaintDto, currentUser: User): Promise<Complaint> {
+    if (dto.type && dto.type !== ComplaintKind.ISSUE) {
+      throw new BadRequestException(
+        "Complaint records must be created through the complaint-case endpoint",
+      );
+    }
     return this.createInternal(dto, currentUser);
   }
 
@@ -871,8 +948,15 @@ export class ComplaintsService implements OnModuleInit {
         movItemsFromDto = dto.mov_checklist.map((item) => item.text);
       }
 
+      const createdAt = new Date();
+      const ticketTrackingCode = await this.generateIssueTrackingCode(
+        dto.department,
+        createdAt,
+      );
+
       const task = this.complaintRepo.create({
-        ticket_tracking_code: await this.createUniqueTicketTrackingCode(),
+        ticket_tracking_code: ticketTrackingCode,
+        created_at: createdAt,
         title: dto.title,
         description: dto.description || "",
         department: dto.department,
@@ -1041,8 +1125,11 @@ export class ComplaintsService implements OnModuleInit {
       const sortOrder =
         payload?.pagination?.sortOrder || payload?.sortOrder || "DESC";
 
+      const visibility = currentUser
+        ? await this.getIssueVisibilityContext(currentUser)
+        : undefined;
       const qb = this.complaintRepo.createQueryBuilder("complaint");
-      await this.applyRoleFilters(qb, currentUser);
+      await this.applyRoleFilters(qb, currentUser, visibility);
 
       const safeFilters = { ...payload };
       delete safeFilters.pagination;
@@ -1055,6 +1142,8 @@ export class ComplaintsService implements OnModuleInit {
         Object.assign(safeFilters, safeFilters.filters);
         delete safeFilters.filters;
       }
+      safeFilters.type = ComplaintKind.ISSUE;
+      const isIssueSearch = true;
 
       // Handle department filter
       let departmentFilter: string | undefined = undefined;
@@ -1258,7 +1347,7 @@ export class ComplaintsService implements OnModuleInit {
 
       // Create a separate query builder for counts (without pagination)
       const countQb = this.complaintRepo.createQueryBuilder("complaint");
-      await this.applyRoleFilters(countQb, currentUser);
+      await this.applyRoleFilters(countQb, currentUser, visibility);
 
       // Apply all the same filters to countQb as we did to qb
       if (startDate) {
@@ -1374,6 +1463,23 @@ export class ComplaintsService implements OnModuleInit {
         otherComplaintsCount = await otherComplaintsQb.getCount();
       }
 
+      let statusCounts: Record<string, number> = {};
+      if (isIssueSearch) {
+        const statusCountQb = this.complaintRepo.createQueryBuilder("complaint");
+        await this.applyRoleFilters(statusCountQb, currentUser, visibility);
+        const statusRows = await statusCountQb
+          .select("complaint.status", "status")
+          .addSelect("COUNT(complaint.id)", "count")
+          .andWhere("complaint.type = :issueKind", {
+            issueKind: ComplaintKind.ISSUE,
+          })
+          .groupBy("complaint.status")
+          .getRawMany<{ status: string; count: string }>();
+        statusCounts = Object.fromEntries(
+          statusRows.map((row) => [row.status || "unknown", Number(row.count)]),
+        );
+      }
+
       return {
           data,
           pagination: {
@@ -1389,6 +1495,7 @@ export class ComplaintsService implements OnModuleInit {
           assigned_to_team: assignedToTeamCount,
           other_complaints: otherComplaintsCount,
         },
+        statusCounts,
       };
     } catch (e) {
       throw e;
@@ -1398,32 +1505,10 @@ export class ComplaintsService implements OnModuleInit {
   async getDashboardStats(filters: any, currentUser?: User) {
     try {
       const qb = this.complaintRepo.createQueryBuilder("complaint");
-      
-      // Org-wide visibility is granted to:
-      // 1. Role-based SUPER_ADMIN / ADMIN
-      // 2. Any user with explicit super_admin permission
-      // 3. Any user whose task reports permission has view_all === true
-      const perms = currentUser
-        ? await this.permissionsService.getUserPermissions(Number(currentUser.id))
-        : null;
-      const deptKey =
-        currentUser?.department &&
-        perms?.[currentUser.department]?.complaints
-          ? currentUser.department
-          : null;
-      const modulePermissions =
-        (deptKey ? perms?.[deptKey]?.complaints : null) ||
-        perms?.admin?.complaints ||
-        perms?.complaints?.complaints ||
-        perms?.complaints ||
-        {};
-      const reports = modulePermissions?.reports || {};
-      const isSuperAdminOrAdmin =
-        currentUser &&
-        (currentUser.role === UserRole.SUPER_ADMIN ||
-          currentUser.role === UserRole.ADMIN ||
-          (perms && (perms as any).super_admin === true) ||
-          reports.view_all === true);
+      qb.andWhere("complaint.type = :issueKind", {
+        issueKind: ComplaintKind.ISSUE,
+      });
+      await this.applyRoleFilters(qb, currentUser);
 
       if (filters.start_date) {
         qb.andWhere("complaint.created_at >= :start_date", {
@@ -1467,62 +1552,26 @@ export class ComplaintsService implements OnModuleInit {
         );
       }
 
-      // Apply visibility filters last, in a single bracket to ensure correct logic
-      if (!isSuperAdminOrAdmin) {
-        qb.andWhere(
-          new Brackets((mainQb) => {
-            // First, include all tasks the user would normally see
-            // (assigned, created, reported, dept head/manager sees dept tasks)
-            this.applyRoleFiltersWithoutBrackets(mainQb, currentUser);
-
-            // Then, if there's a department filter, also apply it as an option
-            if (filters.department) {
-              const lowerDept = String(filters.department).toLowerCase();
-              mainQb.orWhere(
-                new Brackets((dqb) => {
-                  if (
-                    filters.strictDepartment === true ||
-                    filters.strictDepartment === "true"
-                  ) {
-                    dqb.where("complaint.department = :filterDept", {
-                      filterDept: lowerDept,
-                    });
-                  } else {
-                    dqb.where("complaint.assigned_users_meta @> :deptMeta::jsonb", {
-                      deptMeta: JSON.stringify([{ department: lowerDept }]),
-                    });
-                    dqb.orWhere("complaint.department = :filterDept", {
-                      filterDept: lowerDept,
-                    });
-                  }
-                }),
-              );
-            }
-          }),
-        );
-      } else {
-        // Admin/super admin: just apply department filter if present
-        if (filters.department) {
-          const lowerDept = String(filters.department).toLowerCase();
-          if (
-            filters.strictDepartment === true ||
-            filters.strictDepartment === "true"
-          ) {
-            qb.andWhere("complaint.department = :filterDept", {
-              filterDept: lowerDept,
-            });
-          } else {
-            qb.andWhere(
-              new Brackets((dqb) => {
-                dqb.where("complaint.assigned_users_meta @> :deptMeta::jsonb", {
-                  deptMeta: JSON.stringify([{ department: lowerDept }]),
-                });
-                dqb.orWhere("complaint.department = :filterDept", {
-                  filterDept: lowerDept,
-                });
-              }),
-            );
-          }
+      if (filters.department) {
+        const lowerDept = String(filters.department).toLowerCase();
+        if (
+          filters.strictDepartment === true ||
+          filters.strictDepartment === "true"
+        ) {
+          qb.andWhere("complaint.department = :filterDept", {
+            filterDept: lowerDept,
+          });
+        } else {
+          qb.andWhere(
+            new Brackets((dqb) => {
+              dqb.where("complaint.assigned_users_meta @> :deptMeta::jsonb", {
+                deptMeta: JSON.stringify([{ department: lowerDept }]),
+              });
+              dqb.orWhere("complaint.department = :filterDept", {
+                filterDept: lowerDept,
+              });
+            }),
+          );
         }
       }
 
@@ -1664,29 +1713,10 @@ export class ComplaintsService implements OnModuleInit {
           ? "complaint.completed_date"
           : "complaint.created_at";
       const qb = this.complaintRepo.createQueryBuilder("complaint");
-      
-      // Org-wide visibility mirrors getDashboardStats logic above (role + perms)
-      const perms = currentUser
-        ? await this.permissionsService.getUserPermissions(Number(currentUser.id))
-        : null;
-      const deptKey =
-        currentUser?.department &&
-        perms?.[currentUser.department]?.complaints
-          ? currentUser.department
-          : null;
-      const modulePermissions =
-        (deptKey ? perms?.[deptKey]?.complaints : null) ||
-        perms?.admin?.complaints ||
-        perms?.complaints?.complaints ||
-        perms?.complaints ||
-        {};
-      const reportsPerm = modulePermissions?.reports || {};
-      const isSuperAdminOrAdmin =
-        currentUser &&
-        (currentUser.role === UserRole.SUPER_ADMIN ||
-          currentUser.role === UserRole.ADMIN ||
-          (perms && (perms as any).super_admin === true) ||
-          reportsPerm.view_all === true);
+      qb.andWhere("complaint.type = :issueKind", {
+        issueKind: ComplaintKind.ISSUE,
+      });
+      await this.applyRoleFilters(qb, currentUser);
 
       if (query.start_date) {
         qb.andWhere(`${dateField} >= :start_date`, {
@@ -1728,62 +1758,26 @@ export class ComplaintsService implements OnModuleInit {
         );
       }
 
-      // Apply visibility filters last, in a single bracket to ensure correct logic
-      if (!isSuperAdminOrAdmin) {
-        qb.andWhere(
-          new Brackets((mainQb) => {
-            // First, include all tasks the user would normally see
-            // (assigned, created, reported, dept head/manager sees dept tasks)
-            this.applyRoleFiltersWithoutBrackets(mainQb, currentUser);
-
-            // Then, if there's a department filter, also apply it as an option
-            if (query.department) {
-              const lowerDept = String(query.department).toLowerCase();
-              mainQb.orWhere(
-                new Brackets((dqb) => {
-                  if (
-                    query.strictDepartment === true ||
-                    query.strictDepartment === "true"
-                  ) {
-                    dqb.where("complaint.department = :filterDept", {
-                      filterDept: lowerDept,
-                    });
-                  } else {
-                    dqb.where("complaint.assigned_users_meta @> :deptMeta::jsonb", {
-                      deptMeta: JSON.stringify([{ department: lowerDept }]),
-                    });
-                    dqb.orWhere("complaint.department = :filterDept", {
-                      filterDept: lowerDept,
-                    });
-                  }
-                }),
-              );
-            }
-          }),
-        );
-      } else {
-        // Admin/super admin: just apply department filter if present
-        if (query.department) {
-          const lowerDept = String(query.department).toLowerCase();
-          if (
-            query.strictDepartment === true ||
-            query.strictDepartment === "true"
-          ) {
-            qb.andWhere("complaint.department = :filterDept", {
-              filterDept: lowerDept,
-            });
-          } else {
-            qb.andWhere(
-              new Brackets((dqb) => {
-                dqb.where("complaint.assigned_users_meta @> :deptMeta::jsonb", {
-                  deptMeta: JSON.stringify([{ department: lowerDept }]),
-                });
-                dqb.orWhere("complaint.department = :filterDept", {
-                  filterDept: lowerDept,
-                });
-              }),
-            );
-          }
+      if (query.department) {
+        const lowerDept = String(query.department).toLowerCase();
+        if (
+          query.strictDepartment === true ||
+          query.strictDepartment === "true"
+        ) {
+          qb.andWhere("complaint.department = :filterDept", {
+            filterDept: lowerDept,
+          });
+        } else {
+          qb.andWhere(
+            new Brackets((dqb) => {
+              dqb.where("complaint.assigned_users_meta @> :deptMeta::jsonb", {
+                deptMeta: JSON.stringify([{ department: lowerDept }]),
+              });
+              dqb.orWhere("complaint.department = :filterDept", {
+                filterDept: lowerDept,
+              });
+            }),
+          );
         }
       }
 
@@ -2075,6 +2069,9 @@ export class ComplaintsService implements OnModuleInit {
       const qb = this.complaintRepo
         .createQueryBuilder("complaint")
         .where("complaint.id = :id", { id })
+        .andWhere("complaint.type = :issueKind", {
+          issueKind: ComplaintKind.ISSUE,
+        })
         .leftJoinAndSelect("complaint.attachments", "attachments")
         .leftJoinAndSelect("complaint.comments", "comments")
         .leftJoinAndSelect("comments.author", "comment_author")
@@ -2084,6 +2081,7 @@ export class ComplaintsService implements OnModuleInit {
         .leftJoinAndSelect("complaint.created_by", "created_by")
         .leftJoinAndSelect("complaint.updated_by", "updated_by");
 
+      await this.applyRoleFilters(qb, currentUser);
       const task = await qb.getOne();
       if (!task) {
         throw new NotFoundException("Complaint not found");
@@ -2091,52 +2089,6 @@ export class ComplaintsService implements OnModuleInit {
 
       if (currentUser) {
         const perms = await this.getComplaintPermissionsForUser(currentUser);
-        const userId = Number(currentUser.id);
-        const assignedIds = Array.isArray(task.assigned_user_ids)
-          ? task.assigned_user_ids
-              .map((v) => Number(v))
-              .filter((v) => !isNaN(v))
-          : [];
-        const approverIds = Array.isArray(task.approval_required_user_ids)
-          ? task.approval_required_user_ids
-              .map((v) => Number(v))
-              .filter((v) => !isNaN(v))
-          : [];
-        const isAssignee = assignedIds.includes(userId);
-        const isApprover = approverIds.includes(userId);
-        const isReporterOrCreator =
-          (task.reported_by_id != null &&
-            Number(task.reported_by_id) === userId) ||
-          (task.created_by_id != null && Number(task.created_by_id) === userId);
-
-        // E. Check if user is a manager of any assigned user's department
-        const isManagerOfAssignee =
-          currentUser.department &&
-          (currentUser.role === UserRole.DEPT_HEAD ||
-            currentUser.role === UserRole.MANAGER ||
-            currentUser.role === UserRole.TEAM_LEAD) &&
-          Array.isArray(task.assigned_users_meta) &&
-          task.assigned_users_meta.some(
-            (meta) => meta.department === currentUser.department,
-          );
-
-        const isAdminRole =
-          currentUser.role === UserRole.SUPER_ADMIN ||
-          currentUser.role === UserRole.ADMIN;
-
-        if (
-          !perms.canView &&
-          !isAdminRole &&
-          !isAssignee &&
-          !isApprover &&
-          !isReporterOrCreator &&
-          !isManagerOfAssignee
-        ) {
-          throw new ForbiddenException(
-            "Insufficient permissions to view this task",
-          );
-        }
-
         const canSeeInternalComments = this.canSeeInternalTaskComments(
           task,
           currentUser,
@@ -2200,6 +2152,33 @@ export class ComplaintsService implements OnModuleInit {
     }
   }
 
+  async findIssueSummaryIfAccessible(
+    id: number,
+    currentUser: User,
+  ): Promise<Pick<Complaint, "id" | "title" | "status" | "department"> | null> {
+    const perms = await this.getComplaintPermissionsForUser(currentUser);
+    if (!perms.canView) return null;
+
+    const visibility = await this.getIssueVisibilityContext(
+      currentUser,
+      perms.reportScope,
+    );
+    const qb = this.complaintRepo
+      .createQueryBuilder("complaint")
+      .select([
+        "complaint.id",
+        "complaint.title",
+        "complaint.status",
+        "complaint.department",
+      ])
+      .where("complaint.id = :id", { id })
+      .andWhere("complaint.type = :issueKind", {
+        issueKind: ComplaintKind.ISSUE,
+      });
+    this.applyIssueVisibilityFilter(qb, visibility);
+    return (await qb.getOne()) || null;
+  }
+
   private filterMovItemsForUser(task: Complaint, currentUser: User): void {
     const assignments = Array.isArray(task.mov_assignments)
       ? task.mov_assignments
@@ -2236,9 +2215,33 @@ export class ComplaintsService implements OnModuleInit {
     currentUser: User,
   ): Promise<Complaint> {
     try {
+      if (dto.type && dto.type !== ComplaintKind.ISSUE) {
+        throw new BadRequestException(
+          "Issue records cannot be changed to complaint records",
+        );
+      }
       const task = await this.findOne(id, currentUser, { filterMov: false });
 
-      // If user is trying to CLOSE a COMPLETED task, allow it if they are the creator or reporter
+      if (dto.status === ComplaintStatus.IN_PROGRESS) {
+        const assignedIds = [
+          ...(Array.isArray(task.assigned_user_ids)
+            ? task.assigned_user_ids
+            : []),
+          ...(Array.isArray(task.assigned_users_meta)
+            ? task.assigned_users_meta.map((assignee) => assignee?.user_id)
+            : []),
+        ].map(Number);
+        const hasAssignee = assignedIds.some(
+          (assignedId) => Number.isInteger(assignedId) && assignedId > 0,
+        );
+        if (!hasAssignee) {
+          throw new ConflictException(
+            "Assign the ticket before starting work.",
+          );
+        }
+      }
+
+      // Closing a completed task follows the same authorization as statusTransition.
       if (
         task.status === ComplaintStatus.COMPLETED &&
         dto.status === ComplaintStatus.CLOSED
@@ -2248,10 +2251,25 @@ export class ComplaintsService implements OnModuleInit {
         const isAdmin =
           currentUser.role === UserRole.SUPER_ADMIN ||
           currentUser.role === UserRole.ADMIN;
+        const perms = await this.getComplaintPermissionsForUser(currentUser);
+        const configuredApprover = Array.isArray(
+          task.approval_required_user_ids,
+        )
+          ? task.approval_required_user_ids
+              .map(Number)
+              .includes(Number(currentUser.id))
+          : false;
 
-        if (!isCreator && !isReporter && !isAdmin) {
+        if (
+          !isCreator &&
+          !isReporter &&
+          !isAdmin &&
+          !perms.canUpdate &&
+          !perms.canApprove &&
+          !configuredApprover
+        ) {
           throw new ForbiddenException(
-            "Only the creator, assigner, or an Admin can close this task.",
+            "You are not authorized to close this ticket.",
           );
         }
       }
@@ -2262,12 +2280,34 @@ export class ComplaintsService implements OnModuleInit {
         const allowedTransitions: Record<string, ComplaintStatus[]> = {
           [ComplaintStatus.DRAFT]: [ComplaintStatus.OPEN],
           [ComplaintStatus.OPEN]: [ComplaintStatus.IN_PROGRESS, ComplaintStatus.CANCELLED],
-          [ComplaintStatus.IN_PROGRESS]: [
-            ComplaintStatus.COMPLETED,
-            ComplaintStatus.CANCELLED,
-            ComplaintStatus.BLOCKED,
-          ],
-          [ComplaintStatus.BLOCKED]: [ComplaintStatus.IN_PROGRESS, ComplaintStatus.CANCELLED],
+          [ComplaintStatus.IN_PROGRESS]:
+            task.workflow_type === ComplaintWorkflowType.APPROVAL_REQUIRED
+              ? [
+                  ComplaintStatus.PENDING_APPROVAL,
+                  ComplaintStatus.BLOCKED,
+                  ComplaintStatus.CANCELLED,
+                ]
+              : [
+                  ComplaintStatus.COMPLETED,
+                  ComplaintStatus.CANCELLED,
+                  ComplaintStatus.BLOCKED,
+                ],
+          [ComplaintStatus.BLOCKED]:
+            task.workflow_type === ComplaintWorkflowType.APPROVAL_REQUIRED
+              ? [ComplaintStatus.IN_PROGRESS, ComplaintStatus.CANCELLED]
+              : [
+                  ComplaintStatus.IN_PROGRESS,
+                  ComplaintStatus.COMPLETED,
+                  ComplaintStatus.CANCELLED,
+                ],
+          pending:
+            task.workflow_type === ComplaintWorkflowType.APPROVAL_REQUIRED
+              ? [ComplaintStatus.IN_PROGRESS, ComplaintStatus.CANCELLED]
+              : [
+                  ComplaintStatus.IN_PROGRESS,
+                  ComplaintStatus.COMPLETED,
+                  ComplaintStatus.CANCELLED,
+                ],
           [ComplaintStatus.COMPLETED]:
             task.workflow_type === ComplaintWorkflowType.APPROVAL_REQUIRED
               ? [ComplaintStatus.PENDING_APPROVAL, ComplaintStatus.IN_PROGRESS]
@@ -2295,7 +2335,7 @@ export class ComplaintsService implements OnModuleInit {
           oldStatus === ComplaintStatus.CLOSED ||
           oldStatus === ComplaintStatus.CANCELLED
         ) {
-          throw new ConflictException("Cannot edit Closed/Cancelled tasks");
+          throw new ConflictException("Cannot edit Closed/Cancelled Complaints");
         }
       }
 
@@ -3167,7 +3207,10 @@ export class ComplaintsService implements OnModuleInit {
       .where("ta.approval_required_user_ids @> ARRAY[:userId]::int[]", {
         userId,
       })
-      .andWhere("ta.approval_status IS NOT NULL");
+      .andWhere("ta.approval_status IS NOT NULL")
+      .andWhere("complaint.type = :issueKind", {
+        issueKind: ComplaintKind.ISSUE,
+      });
 
     const approvals = await qb.getMany();
     return approvals;
@@ -4268,13 +4311,23 @@ export class ComplaintsService implements OnModuleInit {
     }
   }
 
-  async listForLookup(params?: EntityLookupParams): Promise<LookupOption[]> {
+  async listForLookup(
+    params: EntityLookupParams | undefined,
+    currentUser: User,
+  ): Promise<LookupOption[]> {
+    const visibility = await this.getIssueVisibilityContext(currentUser);
     return listEntityLookup(
       this.complaintRepo,
       {
         profile: LOOKUP_PROFILES.tickets,
         searchFields: ["title"],
         labelFallback: (row) => `#${row.id}`,
+        extraWhere: (qb, alias) => {
+          qb.andWhere(`${alias}.type = :lookupIssueKind`, {
+            lookupIssueKind: ComplaintKind.ISSUE,
+          });
+          this.applyIssueVisibilityFilter(qb, visibility, alias);
+        },
       },
       params,
     );

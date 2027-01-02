@@ -1,6 +1,11 @@
 jest.mock("web-push", () => ({}));
 
-import { Complaint } from "./entities/complaint.entity";
+import {
+  Complaint,
+  ComplaintKind,
+  ComplaintStatus,
+  ComplaintWorkflowType,
+} from "./entities/complaint.entity";
 import { User, UserRole } from "../users/user.entity";
 import { ComplaintsService } from "./complaints.service";
 
@@ -8,6 +13,7 @@ describe("ComplaintsService.findOne ticket-comment privacy", () => {
   const makeService = (task: Complaint) => {
     const queryBuilder = {
       where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
       leftJoinAndSelect: jest.fn().mockReturnThis(),
       getOne: jest.fn().mockResolvedValue(task),
     };
@@ -93,6 +99,288 @@ describe("ComplaintsService.findOne ticket-comment privacy", () => {
   });
 });
 
+describe("ComplaintsService issue visibility", () => {
+  const makeFindOneService = (
+    permissionData: unknown,
+    dataScopeService: Record<string, unknown> = {},
+  ) => {
+    const queryBuilder = {
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      leftJoinAndSelect: jest.fn().mockReturnThis(),
+      getOne: jest.fn().mockResolvedValue(null),
+    };
+    const service = new ComplaintsService(
+      { createQueryBuilder: () => queryBuilder } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {
+        getUserPermissions: jest.fn().mockResolvedValue(permissionData),
+      } as never,
+      dataScopeService as never,
+      {} as never,
+    );
+    return { service, queryBuilder };
+  };
+
+  it("scopes direct issue lookups to the creator and explicit assignees", async () => {
+    const { service, queryBuilder } = makeFindOneService({
+      tickets: { view: true },
+    });
+    await expect(
+      service.findOne(8, {
+        id: 44,
+        role: UserRole.USER,
+        department: null,
+      } as User),
+    ).rejects.toThrow("Complaint not found");
+
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+      "complaint.type = :issueKind",
+      { issueKind: ComplaintKind.ISSUE },
+    );
+    const visibilityScope = queryBuilder.andWhere.mock.calls[1][0] as {
+      whereFactory: (builder: {
+        where: jest.Mock;
+        orWhere: jest.Mock;
+      }) => void;
+    };
+    const scopeBuilder = {
+      where: jest.fn().mockReturnThis(),
+      orWhere: jest.fn().mockReturnThis(),
+    };
+    visibilityScope.whereFactory(scopeBuilder);
+
+    expect(scopeBuilder.where).toHaveBeenCalledWith(
+      "complaint.created_by_id IN (:...issueVisibilityUserIds)",
+      { issueVisibilityUserIds: [44] },
+    );
+    expect(scopeBuilder.orWhere).toHaveBeenCalledWith(
+      "complaint.assigned_user_ids && :issueVisibilityUserIdArray::int[]",
+      { issueVisibilityUserIdArray: [44] },
+    );
+  });
+
+  it("limits department managers to their department and assigned department users", async () => {
+    const { service, queryBuilder } = makeFindOneService(
+      {
+        tickets: { view: true, reports: { view_dept: true } },
+      },
+      {
+        getDepartmentUserIds: jest.fn().mockResolvedValue([44, 45]),
+      },
+    );
+
+    await expect(
+      service.findOne(8, {
+        id: 44,
+        role: UserRole.MANAGER,
+        department: "IT",
+      } as unknown as User),
+    ).rejects.toThrow("Complaint not found");
+
+    const visibilityScope = queryBuilder.andWhere.mock.calls[1][0] as {
+      whereFactory: (builder: {
+        where: jest.Mock;
+        orWhere: jest.Mock;
+      }) => void;
+    };
+    const scopeBuilder = {
+      where: jest.fn().mockReturnThis(),
+      orWhere: jest.fn().mockReturnThis(),
+    };
+    visibilityScope.whereFactory(scopeBuilder);
+
+    expect(scopeBuilder.orWhere).toHaveBeenCalledWith(
+      "complaint.department = :issueVisibilityDepartment",
+      { issueVisibilityDepartment: "it" },
+    );
+    expect(scopeBuilder.orWhere).toHaveBeenCalledWith(
+      "complaint.assigned_user_ids && :issueVisibilityDepartmentUserIds::int[]",
+      { issueVisibilityDepartmentUserIds: [44, 45] },
+    );
+  });
+
+  it("keeps the organization-wide scope available to admins", async () => {
+    const { service, queryBuilder } = makeFindOneService({
+      tickets: { view: true },
+    });
+
+    await expect(
+      service.findOne(8, {
+        id: 1,
+        role: UserRole.ADMIN,
+        department: null,
+      } as User),
+    ).rejects.toThrow("Complaint not found");
+
+    expect(queryBuilder.andWhere).toHaveBeenCalledTimes(1);
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+      "complaint.type = :issueKind",
+      { issueKind: ComplaintKind.ISSUE },
+    );
+  });
+});
+
+describe("ComplaintsService issue resolution", () => {
+  it("does not start work on an unassigned issue", async () => {
+    const issue = {
+      id: 8,
+      type: ComplaintKind.ISSUE,
+      status: ComplaintStatus.OPEN,
+      workflow_type: ComplaintWorkflowType.STANDARD,
+      assigned_user_ids: [],
+      assigned_users_meta: [],
+    } as Complaint;
+    const save = jest.fn();
+    const service = new ComplaintsService(
+      { save } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    jest.spyOn(service, "findOne").mockResolvedValue(issue);
+
+    await expect(
+      service.update(
+        issue.id,
+        { status: ComplaintStatus.IN_PROGRESS },
+        {
+          id: 44,
+          role: UserRole.USER,
+          department: null,
+        } as User,
+      ),
+    ).rejects.toThrow("Assign the ticket before starting work.");
+
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("allows a standard issue to resolve directly from waiting status", async () => {
+    const issue = {
+      id: 8,
+      type: ComplaintKind.ISSUE,
+      status: ComplaintStatus.BLOCKED,
+      workflow_type: ComplaintWorkflowType.STANDARD,
+      completed_date: null,
+      description: "",
+      progress: 0,
+      assigned_user_ids: [44],
+      assigned_users_meta: [],
+      approval_required_user_ids: [],
+      mov_items: [],
+      mov_assignments: [],
+    } as Complaint;
+    const save = jest.fn(async (record: Complaint) => record);
+    const service = new ComplaintsService(
+      { save } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    jest.spyOn(service, "findOne").mockResolvedValue(issue);
+    jest
+      .spyOn(service as any, "upsertComplaintApprovalState")
+      .mockResolvedValue(undefined);
+    jest.spyOn(service as any, "logActivity").mockResolvedValue(undefined);
+    jest
+      .spyOn(service as any, "deleteDueRemindersForComplaint")
+      .mockResolvedValue(undefined);
+    jest
+      .spyOn(service as any, "sendStatusUpdateNotifications")
+      .mockResolvedValue(undefined);
+
+    await service.update(
+      issue.id,
+      { status: ComplaintStatus.COMPLETED },
+      {
+        id: 44,
+        role: UserRole.USER,
+        department: null,
+      } as User,
+    );
+
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: ComplaintStatus.COMPLETED,
+        completed_date: expect.any(Date),
+      }),
+    );
+  });
+
+  it("completes an issue and records its completion date", async () => {
+    const issue = {
+      id: 8,
+      status: ComplaintStatus.IN_PROGRESS,
+      workflow_type: ComplaintWorkflowType.STANDARD,
+      completed_date: null,
+    } as Complaint;
+    const save = jest.fn(async (record: Complaint) => record);
+    const service = new ComplaintsService(
+      { save } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    jest.spyOn(service, "findOne").mockResolvedValue(issue);
+    jest
+      .spyOn(service as any, "deleteDueRemindersForComplaint")
+      .mockResolvedValue(undefined);
+    jest.spyOn(service as any, "logActivity").mockResolvedValue(undefined);
+    jest
+      .spyOn(service as any, "sendStatusUpdateNotifications")
+      .mockResolvedValue(undefined);
+
+    await service.complete(8, {
+      id: 44,
+      role: UserRole.USER,
+      department: null,
+    } as User);
+
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 8,
+        status: ComplaintStatus.COMPLETED,
+        completed_date: expect.any(Date),
+      }),
+    );
+  });
+});
+
 describe("ComplaintsService.trackTicketByCode", () => {
   const makeService = (findOne: jest.Mock) =>
     new ComplaintsService(
@@ -128,7 +416,10 @@ describe("ComplaintsService.trackTicketByCode", () => {
     );
 
     expect(findOne).toHaveBeenCalledWith({
-      where: { ticket_tracking_code: ticket.ticket_tracking_code },
+      where: {
+        ticket_tracking_code: ticket.ticket_tracking_code,
+        type: ComplaintKind.ISSUE,
+      },
       select: [
         "ticket_tracking_code",
         "title",
@@ -146,6 +437,65 @@ describe("ComplaintsService.trackTicketByCode", () => {
 
     await expect(service.trackTicketByCode("TKT-UNKNOWN")).rejects.toThrow(
       "Ticket not found for this tracking code",
+    );
+  });
+});
+
+describe("ComplaintsService.findAll issue status counts", () => {
+  it("returns grouped status totals for issue searches", async () => {
+    const makeQueryBuilder = (rows: Array<{ status: string; count: string }> = []) => {
+      const builder = {
+        andWhere: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        take: jest.fn().mockReturnThis(),
+        select: jest.fn().mockReturnThis(),
+        addSelect: jest.fn().mockReturnThis(),
+        groupBy: jest.fn().mockReturnThis(),
+        getManyAndCount: jest.fn().mockResolvedValue([[], 0]),
+        getRawMany: jest.fn().mockResolvedValue(rows),
+      };
+      return builder;
+    };
+    const listQuery = makeQueryBuilder();
+    const countQuery = makeQueryBuilder();
+    const statusCountQuery = makeQueryBuilder([
+      { status: "open", count: "3" },
+      { status: "completed", count: "2" },
+    ]);
+    const createQueryBuilder = jest
+      .fn()
+      .mockReturnValueOnce(listQuery)
+      .mockReturnValueOnce(countQuery)
+      .mockReturnValueOnce(statusCountQuery);
+    const service = new ComplaintsService(
+      { createQueryBuilder } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      { parseTeamFilter: jest.fn().mockReturnValue(null) } as never,
+      {} as never,
+    );
+
+    const result = await service.findAll(
+      {
+        pagination: { page: 1, pageSize: 20 },
+        filters: { type: ComplaintKind.ISSUE },
+      },
+      undefined,
+    );
+
+    expect(result.statusCounts).toEqual({ open: 3, completed: 2 });
+    expect(statusCountQuery.andWhere).toHaveBeenCalledWith(
+      "complaint.type = :issueKind",
+      { issueKind: ComplaintKind.ISSUE },
     );
   });
 });

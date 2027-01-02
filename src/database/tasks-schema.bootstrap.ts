@@ -2,22 +2,17 @@ import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
 import { DataSource } from "typeorm";
 
 /**
- * Ensures optional chat-link columns exist on tasks when synchronize
- * did not apply them (e.g. sync off / older prod schema).
- * Safe additive ALTER only — no drops / type changes.
+ * Ensures optional task columns exist when synchronize is disabled or the
+ * database schema predates the entity fields.
  */
 @Injectable()
-export class TasksChatColumnsBootstrap implements OnModuleInit {
-  private readonly logger = new Logger(TasksChatColumnsBootstrap.name);
+export class TasksSchemaBootstrap implements OnModuleInit {
+  private readonly logger = new Logger(TasksSchemaBootstrap.name);
 
   constructor(private readonly dataSource: DataSource) {}
 
-  async onModuleInit() {
-    void this.ensureColumns().catch((err) => {
-      this.logger.warn(
-        `tasks chat columns ensure skipped: ${err?.message || err}`,
-      );
-    });
+  async onModuleInit(): Promise<void> {
+    await this.ensureColumns();
   }
 
   private async ensureColumns() {
@@ -31,9 +26,13 @@ export class TasksChatColumnsBootstrap implements OnModuleInit {
       ALTER TABLE "tasks"
         ADD COLUMN IF NOT EXISTS "source_message_id" varchar DEFAULT NULL;
     `);
+    await this.dataSource.query(`
+      ALTER TABLE "tasks"
+        ADD COLUMN IF NOT EXISTS "initiative_id" integer DEFAULT NULL;
+    `);
 
     this.logger.log(
-      'Ensured optional columns "source_chat_id" and "source_message_id" on tasks',
+      'Ensured optional task columns "source_chat_id", "source_message_id", and "initiative_id"',
     );
   }
 }

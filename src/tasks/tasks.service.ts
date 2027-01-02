@@ -4133,7 +4133,7 @@ export class TasksService implements OnModuleInit {
 
       const numericId = typeof id === "number" ? id : parseInt(id, 10);
       if (isNaN(numericId)) {
-        throw new NotFoundException("Invalid task ID");
+        throw new NotFoundException("Assignee cannot be appproved and rejected");
       }
 
       const qb = this.taskRepo
