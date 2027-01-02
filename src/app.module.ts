@@ -46,6 +46,7 @@ import { ChatModule } from "./chat/chat.module";
 import { ApiKeysModule } from "./api-keys/api-keys.module";
 import { PreventHardDeleteBootstrap } from "./database/prevent-hard-delete.bootstrap";
 import { TasksSchemaBootstrap } from "./database/tasks-schema.bootstrap";
+import { ComplaintReferenceCounterBootstrap } from "./database/complaint-reference-counter.bootstrap";
 
 @Module({
   imports: [
@@ -119,6 +120,7 @@ import { TasksSchemaBootstrap } from "./database/tasks-schema.bootstrap";
     AppService,
     PreventHardDeleteBootstrap,
     TasksSchemaBootstrap,
+    ComplaintReferenceCounterBootstrap,
   ],
 })
 export class AppModule {}
